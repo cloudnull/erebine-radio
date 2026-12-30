@@ -158,7 +158,19 @@ export default function App() {
   const takeOver = useCallback(async (stationId?: string) => {
     setArmed(true);
     resumeVu();
-    if (player.isSounding()) return;
+    // Tuning bed first: static + a soft hum, local, synchronous. Something
+    // is heard instantly, before any fetch; it ducks out on real audio.
+    player.startTuning();
+    // If the dial is still silent three seconds in, the bed is the only
+    // thing the listener has — keep it running rather than going quiet.
+    const watchdogGen = powerGen.current;
+    const watchdog = setTimeout(() => {
+      if (watchdogGen === powerGen.current && !player.isSounding()) player.startTuning();
+    }, 3000);
+    if (player.isSounding()) {
+      clearTimeout(watchdog);
+      return;
+    }
     const gen = powerGen.current;
     const next = stateRef.current?.upcoming.find(
       (t) => t.id !== currentId.current && (!stationId || t.station === stationId),
@@ -191,6 +203,7 @@ export default function App() {
     if (armedRef.current) {
       powerGen.current += 1;
       player.clear();
+      player.stopTuning();
       player.disarm();
       setArmed(false);
       void json('/api/heartbeat', { method: 'POST', body: JSON.stringify({ listeners: 0 }) }).catch(() => {});

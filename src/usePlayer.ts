@@ -81,6 +81,81 @@ export function usePlayer(
     decks[active.current].volume = volume;
   }, [decks, volume]);
 
+  // ---- tuning bed --------------------------------------------------------
+  // Static + a soft hum, generated locally with Web Audio. Starts
+  // synchronously in the click handler, before any network wait, so a
+  // listener always hears *something* instantly; it ducks out the moment a
+  // real deck (filler or track) actually plays. This is the last resort for
+  // a silent dial: it cannot fail on a fetch, a 404, or a rejected play().
+  const tuningRef = useRef<{ ctx: AudioContext; nodes: AudioScheduledSourceNode[]; gains: GainNode[] } | null>(null);
+
+  const startTuning = useCallback(() => {
+    try {
+      if (tuningRef.current) {
+        tuningRef.current.ctx.resume().catch(() => {});
+        return;
+      }
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      ctx.resume().catch(() => {});
+      const len = ctx.sampleRate * 2;
+      const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < len; i += 1) data[i] = Math.random() * 2 - 1;
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+      noise.loop = true;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 1400;
+      const noiseGain = ctx.createGain();
+      noiseGain.gain.value = 0.035;
+      noise.connect(lp).connect(noiseGain).connect(ctx.destination);
+      noise.start();
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = 196;
+      const humGain = ctx.createGain();
+      humGain.gain.value = 0.012;
+      const lfo = ctx.createOscillator();
+      lfo.frequency.value = 0.12;
+      const lfoGain = ctx.createGain();
+      lfoGain.gain.value = 0.006;
+      lfo.connect(lfoGain).connect(humGain.gain);
+      osc.connect(humGain).connect(ctx.destination);
+      osc.start();
+      lfo.start();
+      tuningRef.current = { ctx, nodes: [noise, osc, lfo], gains: [noiseGain, humGain] };
+    } catch {
+      /* tuning is garnish: never break the take-over over it */
+    }
+  }, []);
+
+  const stopTuning = useCallback(() => {
+    const t = tuningRef.current;
+    if (!t) return;
+    tuningRef.current = null;
+    const now = t.ctx.currentTime;
+    for (const g of t.gains) {
+      try {
+        g.gain.setValueAtTime(g.gain.value, now);
+        g.gain.linearRampToValueAtTime(0, now + 0.15);
+      } catch {
+        /* already stopped */
+      }
+    }
+    setTimeout(() => {
+      for (const n of t.nodes) {
+        try {
+          n.stop();
+        } catch {
+          /* already stopped */
+        }
+      }
+    }, 200);
+  }, []);
+
   /** Bump a deck's generation so anything still pending on it becomes stale. */
   const bump = (el: Deck) => {
     el._gen = (el._gen ?? 0) + 1;
@@ -139,6 +214,8 @@ export function usePlayer(
       });
       on(el, 'play', () => {
         sounding.current = true;
+        // Real audio is sounding: the tuning bed has done its job.
+        stopTuningRef.current?.();
         if (active.current === i) setPlaying(true);
       });
       on(el, 'pause', () => {
@@ -363,6 +440,9 @@ export function usePlayer(
     if (next) preloadNext(next);
   };
 
+  const stopTuningRef = useRef(stopTuning);
+  stopTuningRef.current = stopTuning;
+
   const fillerAdvanceRef = useRef<() => void>(() => {});
   fillerAdvanceRef.current = () => {
     const { clips, i } = filler.current;
@@ -426,8 +506,9 @@ export function usePlayer(
   const pause = useCallback(() => {
     // Both decks: a pause mid-crossfade or mid-intro must silence everything.
     for (const el of decks) el.pause();
+    stopTuning();
     setPlaying(false);
-  }, [decks]);
+  }, [decks, stopTuning]);
 
   /**
    * Cut the current sound immediately — station flip. The old station's song
@@ -446,8 +527,9 @@ export function usePlayer(
     fillingRef.current = false;
     setFilling(false);
     sounding.current = false;
+    stopTuning();
     setPlaying(false);
-  }, [decks]);
+  }, [decks, stopTuning]);
 
   /** Synchronous "is anything sounding?" — the take-over guard. Derived from
    *  the decks themselves, never from a ref that a failed play() can strand. */
@@ -471,5 +553,5 @@ export function usePlayer(
   const deck = useCallback(() => decks[active.current], [decks]);
   const allDecks = useCallback(() => decks as unknown as (HTMLAudioElement | null)[], [decks]);
 
-  return { track, playing, elapsed, filling, play, playFiller, arm, pause, resume, clear, isSounding, disarm, deck, allDecks };
+  return { track, playing, elapsed, filling, play, playFiller, arm, pause, resume, clear, isSounding, disarm, startTuning, stopTuning, deck, allDecks };
 }
