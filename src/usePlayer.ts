@@ -179,7 +179,12 @@ export function usePlayer(
             ramp(inDeck, volumeRef.current, CROSSFADE_MS);
             setPlaying(true);
           })
-          .catch(() => setPlaying(false));
+          .catch(() => {
+            // A rejected play() must not strand the deck at volume 0.
+            if (inDeck._gen !== gen) return;
+            inDeck.volume = volumeRef.current;
+            setPlaying(false);
+          });
         if (!outDeck.paused) {
           const outGen = outDeck._gen ?? 0;
           ramp(outDeck, 0, CROSSFADE_MS);
@@ -223,7 +228,9 @@ export function usePlayer(
   /** Load and play a track, fading the current deck out. */
   const play = useCallback(
     (next: Track | null) => {
-      if (!next || next.id === trackRef.current?.id) return;
+      // Same track but nothing sounding: a failed attempt must be retryable,
+      // not a permanent refusal.
+      if (!next || (next.id === trackRef.current?.id && decks.some((d) => !d.paused))) return;
       // A real track resets the filler restart budget.
       fillerRestarts.current = 0;
       trackRef.current = next;
@@ -319,14 +326,23 @@ export function usePlayer(
       el._filler = true;
       el.src = clips[0].url;
       // Ramp in instead of snapping to full volume: a voice that fades up
-      // sounds like a station, not a buzzer.
+      // sounds like a station, not a buzzer. The ramp must not depend on
+      // play() resolving — a rejected play() would leave volume pinned at 0
+      // and the dial silent with no error anywhere.
       el.volume = 0;
       el.play()
         .then(() => {
           if (el._gen !== gen) return;
           ramp(el, volumeRef.current, 600);
         })
-        .catch(() => {});
+        .catch(() => {
+          // Playback refused: restore volume and fall back to the ended
+          // handler, which rolls to the next clip or hands off to a track.
+          if (el._gen !== gen) return;
+          el.volume = volumeRef.current;
+          setPlaying(false);
+          fillerAdvanceRef.current?.();
+        });
       setPlaying(true);
     },
     [decks],
@@ -370,7 +386,12 @@ export function usePlayer(
             filler.current = { clips: more, i: 0, extended: true };
             el.src = more[0].url;
             el.volume = volumeRef.current;
-            el.play().catch(() => {});
+            el.play().catch((err) => {
+              console.warn('[radio] still-cutting clip failed to play', err);
+              el._filler = false;
+              stopRef.current();
+              endedRef.current?.();
+            });
           } else {
             el._filler = false;
             stopRef.current();
@@ -387,7 +408,11 @@ export function usePlayer(
     filler.current.i = i + 1;
     el.src = clips[i + 1].url;
     el.volume = volumeRef.current;
-    el.play().catch(() => {});
+    el.play().catch((err) => {
+      console.warn('[radio] filler clip failed to play', err);
+      // A dead clip should not end the chain: roll to the next one.
+      fillerAdvanceRef.current?.();
+    });
   };
 
   /** From a click only: browsers reject play() before a user gesture. */
@@ -424,8 +449,9 @@ export function usePlayer(
     setPlaying(false);
   }, [decks]);
 
-  /** Synchronous "is anything sounding?" — the take-over guard. */
-  const isSounding = useCallback(() => sounding.current, []);
+  /** Synchronous "is anything sounding?" — the take-over guard. Derived from
+   *  the decks themselves, never from a ref that a failed play() can strand. */
+  const isSounding = useCallback(() => decks.some((d) => !d.paused), [decks]);
 
   /** Stop accepting play() calls until the next arm/take-over. */
   const disarm = useCallback(() => {
