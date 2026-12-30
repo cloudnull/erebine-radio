@@ -50,6 +50,8 @@ export default function App() {
   const stateRef = useRef<State | null>(null);
   stateRef.current = state;
   const currentId = useRef<string | null>(null);
+  /** Bumped on power off; async take-overs check it and bail if superseded. */
+  const powerGen = useRef(0);
 
   const onTrackStart = useCallback((track: Track) => {
     currentId.current = track.id;
@@ -111,9 +113,10 @@ export default function App() {
   }, []);
 
   // Tell the engine a browser is listening, so it only spends when someone's here.
+  // Powered off reports 0, so the station goes standby and stops spending.
   useEffect(() => {
     const beat = () =>
-      json('/api/heartbeat', { method: 'POST', body: JSON.stringify({ listeners: 1 }) }).catch(() => {});
+      json('/api/heartbeat', { method: 'POST', body: JSON.stringify({ listeners: armedRef.current ? 1 : 0 }) }).catch(() => {});
     beat();
     const id = setInterval(beat, 8000);
     return () => clearInterval(id);
@@ -136,6 +139,7 @@ export default function App() {
     setArmed(true);
     resumeVu();
     if (player.isSounding()) return;
+    const gen = powerGen.current;
     const next = stateRef.current?.upcoming.find(
       (t) => t.id !== currentId.current && (!stationId || t.station === stationId),
     );
@@ -145,7 +149,8 @@ export default function App() {
     }
     try {
       const { clips } = (await json('/api/filler?station=' + encodeURIComponent(stationId ?? stateRef.current?.station.id ?? ''))) as { clips: Clip[] };
-      if (player.isSounding()) return;
+      // Powered off while the fetch was in flight: do not resurrect audio.
+      if (gen !== powerGen.current || player.isSounding()) return;
       const fresh = stateRef.current?.upcoming.find(
         (t) => t.id !== currentId.current && (!stationId || t.station === stationId),
       );
@@ -156,6 +161,23 @@ export default function App() {
       player.arm();
     }
   }, [player, resumeVu]);
+
+  /**
+   * The power switch. First click tunes in; the second turns the radio off:
+   * silence now, disarmed, and the engine told the listener left so it goes
+   * standby instead of spending on a queue nobody hears.
+   */
+  const power = useCallback(() => {
+    if (armedRef.current) {
+      powerGen.current += 1;
+      player.clear();
+      player.disarm();
+      setArmed(false);
+      void json('/api/heartbeat', { method: 'POST', body: JSON.stringify({ listeners: 0 }) }).catch(() => {});
+    } else {
+      void takeOver();
+    }
+  }, [player, takeOver]);
 
   const flip = async (id: string) => {
     try {
@@ -354,7 +376,8 @@ export default function App() {
             </button>
             <button
               className={`btn btn-onair ${armed && !state?.paused ? 'lit' : ''}`}
-              onClick={() => void takeOver()}
+              onClick={power}
+              aria-pressed={armed}
             >
               {armed ? 'ON AIR' : 'TUNE IN'}
             </button>

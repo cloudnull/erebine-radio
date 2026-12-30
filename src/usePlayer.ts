@@ -419,6 +419,11 @@ export function usePlayer(
   /** Synchronous "is anything sounding?" — the take-over guard. */
   const isSounding = useCallback(() => sounding.current, []);
 
+  /** Stop accepting play() calls until the next arm/take-over. */
+  const disarm = useCallback(() => {
+    armed.current = false;
+  }, []);
+
   const resume = useCallback(() => {
     armed.current = true;
     const el = decks[active.current];
@@ -432,5 +437,5 @@ export function usePlayer(
   const deck = useCallback(() => decks[active.current], [decks]);
   const allDecks = useCallback(() => decks as unknown as (HTMLAudioElement | null)[], [decks]);
 
-  return { track, playing, elapsed, filling, play, playFiller, arm, pause, resume, clear, isSounding, deck, allDecks };
+  return { track, playing, elapsed, filling, play, playFiller, arm, pause, resume, clear, isSounding, disarm, deck, allDecks };
 }
