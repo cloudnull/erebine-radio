@@ -35,6 +35,17 @@ npm run dev                  # radio on :8787, UI on :5173
 Open http://localhost:5173 and click **TUNE IN** — browsers block audio until you click
 something.
 
+> **Windows PowerShell:** if `npm` fails with *"running scripts is disabled on this
+> system"*, PowerShell's execution policy is blocking `npm.ps1`. Either run the commands
+> with `npm.cmd` instead (`npm.cmd run doctor`, `npm.cmd run dev`, …) or allow local
+> scripts once, in an elevated PowerShell:
+>
+> ```powershell
+> Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+> ```
+>
+> After that, plain `npm` works as above. (In `cmd.exe`, `npm` works without any change.)
+
 For a single-port production run:
 
 ```powershell
