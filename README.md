@@ -91,6 +91,16 @@ clamped to whatever `GET /v1/models` advertises for your endpoint. The stored du
 comes from the API's response, not the request — a 180s request returns a full 180s file,
 outro included.
 
+## Album art
+
+Each track gets its own cover, generated from its style prompt on an
+`image_generation` endpoint (`EREBINE_IMAGE_ENDPOINT`, e.g. `co-generator`) in
+the background — art renders in ~40 seconds and costs 4000 image tokens, so it
+never blocks the music pipeline. The Now Playing panel shows the track's art
+(and a station fallback while its own is still rendering); queue and library
+rows get thumbnails. Art is cached on disk under `data/art`, so requeues and
+restarts never regenerate it. Set `ALBUM_ART=false` to turn it off.
+
 ## The library
 
 Every generated track is cached locally under `data/tracks` the moment it lands, so the

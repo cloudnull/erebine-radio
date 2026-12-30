@@ -18,6 +18,7 @@ import { store } from './db.js';
 import { STATIONS, stationById, registerStation, unregisterStation, nextDial, allStations, LYRIC_BANK, DJ_OPENERS, DJ_STATION_CHANGES, DJ_BRIDGES } from './stations.js';
 import { generateTrack, speak, writeLyrics, writeDJTalk, ErebineError } from './erebine.js';
 import { warmFiller } from './filler.js';
+import { generateArtForTrack } from './art.js';
 import { buildSituation, situationBrief, rememberSpoken, styleTeaser } from './dj-context.js';
 
 const HOUR = 3600;
@@ -385,6 +386,18 @@ class RadioEngine {
       if (job.priority) this.upcoming.unshift(id);
       else this.upcoming.push(id);
 
+      // Album art is decorative and slow: generate it in the background so
+      // the music pipeline never waits on it. When it lands, publish so the
+      // Now Playing panel swaps it in.
+      void generateArtForTrack({
+        id,
+        title: job.title,
+        stylePrompt: job.prompt,
+        station: (stationById(job.station) ?? this.stationInfo).name,
+      }).then((ok) => {
+        if (ok) this.publish();
+      });
+
       this.lastError = null;
       this.backfillWarned = false;
     } catch (err) {
@@ -574,6 +587,7 @@ export function view(row) {
     channels: row.channels,
     outputFormat: row.output_format,
     url: `/audio/track/${row.id}`,
+    artUrl: row.art_filename ? `/art/${row.id}` : null,
     introUrl: intro?.file ? `/audio/intro/${intro.file}` : null,
     introText: intro?.text ?? null,
     tokensIn: row.tokens_input,

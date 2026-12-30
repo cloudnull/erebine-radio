@@ -33,11 +33,13 @@ const projectId = str('EREBINE_PROJECT_ID');
 const musicEndpoint = str('EREBINE_MUSIC_ENDPOINT');
 const speechEndpoint = str('EREBINE_SPEECH_ENDPOINT');
 const chatEndpoint = str('EREBINE_CHAT_ENDPOINT');
+const imageEndpoint = str('EREBINE_IMAGE_ENDPOINT');
 const apiKey = str('EREBINE_API_KEY');
 
 const dataDir = path.resolve(ROOT, str('DATA_DIR', 'data'));
 const trackDir = path.join(dataDir, 'tracks');
 const introDir = path.join(dataDir, 'intros');
+const artDir = path.join(dataDir, 'art');
 
 // ACE-Step 1.5 accepts 10-300 whole seconds; the model's own default is 180.
 // Shorter tracks = cheaper radio (output bills 1000 tokens per second of audio),
@@ -50,6 +52,7 @@ export const config = {
   dataDir,
   trackDir,
   introDir,
+  artDir,
   dbPath: path.join(dataDir, 'radio.sqlite'),
   webDist: path.resolve(ROOT, 'dist'),
 
@@ -59,6 +62,7 @@ export const config = {
   musicEndpoint,
   speechEndpoint,
   chatEndpoint,
+  imageEndpoint,
 
   /** POST /v1/music/generations on the music endpoint. */
   musicUrl: `${apiBase}/${projectId}/${musicEndpoint}/v1/music/generations`,
@@ -66,6 +70,8 @@ export const config = {
   modelsUrl: `${apiBase}/${projectId}/${musicEndpoint}/v1/models`,
   /** Project endpoint listing, for auto-discovering slugs. */
   endpointsUrl: `${apiBase}/${projectId}/v1/endpoints`,
+  /** POST /v1/images/generations on the image endpoint. */
+  imageUrl: `${apiBase}/${projectId}/${imageEndpoint}/v1/images/generations`,
 
   /** A track costs a credit hold before dispatch, so a stuck loop is real money. */
   durationSeconds,
@@ -76,6 +82,9 @@ export const config = {
   skipsPerHour: clamp(num('SKIPS_PER_HOUR', 3), 0, 60),
   musicTimeoutMs: clamp(num('MUSIC_TIMEOUT_MS', 420_000), 15_000, 1_800_000),
   speechTimeoutMs: clamp(num('SPEECH_TIMEOUT_MS', 30_000), 2_000, 120_000),
+  imageTimeoutMs: clamp(num('IMAGE_TIMEOUT_MS', 180_000), 15_000, 600_000),
+  /** Album art per track (image_generation endpoint). Off without a slug. */
+  albumArt: flag('ALBUM_ART', true),
 
   /** Generate only while a browser is listening, so an idle tab cannot bill you. */
   standbyWhenIdle: flag('STANDBY_WHEN_IDLE', true),
@@ -93,6 +102,8 @@ config.hasSpeech = Boolean(apiKey && projectId && speechEndpoint);
 config.hasMusic = Boolean(apiKey && projectId && musicEndpoint);
 /** Optional: fresh lyrics per song. Without it the built-in lyric bank is used. */
 config.hasChat = Boolean(apiKey && projectId && chatEndpoint);
+/** Optional: album art. Without it the UI shows a station placeholder. */
+config.hasImages = Boolean(apiKey && projectId && imageEndpoint);
 
 config.missing = [
   ...(!apiKey ? ['EREBINE_API_KEY'] : []),
@@ -101,7 +112,7 @@ config.missing = [
 ];
 
 export function ensureDataDirs() {
-  for (const dir of [config.dataDir, config.trackDir, config.introDir]) {
+  for (const dir of [config.dataDir, config.trackDir, config.introDir, config.artDir]) {
     fs.mkdirSync(dir, { recursive: true });
   }
 }

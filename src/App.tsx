@@ -392,8 +392,22 @@ export default function App() {
               <span className="rendering-note">The DJ is talking while it renders. Nothing here is pre-recorded.</span>
             </div>
           )}
-          <div className="now-label">NOW PLAYING</div>
-          <h2 className="now-title">{now?.title ?? '—'}</h2>
+          <div className="now-head">
+            <div className={`album-art ${player.playing ? 'playing' : ''}`} aria-hidden>
+              {now?.artUrl ? (
+                <img key={now.id} src={now.artUrl} alt="" onError={(e) => { e.currentTarget.style.display = 'none'; }} />
+              ) : (
+                <div className="album-fallback">
+                  <span className="album-monogram">{(state?.station.name ?? 'E').slice(0, 1)}</span>
+                  <span className="album-station">{state?.station.name ?? 'EREBINE'}</span>
+                </div>
+              )}
+            </div>
+            <div className="now-text">
+              <div className="now-label">NOW PLAYING</div>
+              <h2 className="now-title">{now?.title ?? '—'}</h2>
+            </div>
+          </div>
           <div className="now-sub">
             <span>{mmss(player.elapsed)}</span>
             <div className="progress">
@@ -476,6 +490,7 @@ export default function App() {
               {(state?.upcoming ?? []).map((t, i) => (
                 <li key={t.id}>
                   <span className="idx">{i + 1}</span>
+                  {t.artUrl && <img className="row-thumb" src={t.artUrl} alt="" loading="lazy" />}
                   <span className="t-title">{t.title}</span>
                   <span className="t-dur">{mmss(t.duration)}</span>
                 </li>
@@ -494,6 +509,7 @@ export default function App() {
               {(state?.library ?? []).slice(0, 30).map((t) => (
                 <li key={t.id}>
                   <span className="idx">·</span>
+                  {t.artUrl && <img className="row-thumb" src={t.artUrl} alt="" loading="lazy" />}
                   <span className="t-title">{t.title}</span>
                   <span className="t-dur">{mmss(t.duration)}</span>
                   <button

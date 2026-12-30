@@ -23,6 +23,7 @@ const FAKE_MP3 = Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00'), 
 
 let generations = 0;
 let speeches = 0;
+let images = 0;
 const seen = [];
 const chatBriefs = [];
 let chats = 0;
@@ -82,6 +83,23 @@ const upstream = http.createServer((req, res) => {
     if (url.startsWith('/v1/music/content/')) {
       res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
       return res.end(FAKE_MP3);
+    }
+    if (url.endsWith('/v1/images/generations')) {
+      const parsed = JSON.parse(body || '{}');
+      seen.push({ image: parsed });
+      images += 1;
+      if (parsed.response_format === 'url') {
+        return send(200, { data: [{ url: `http://localhost:${PORT}/v1/images/content/fake` }], usage: { input_tokens: 10, output_tokens: 4000 } });
+      }
+      return send(200, {
+        data: [{ b64_json: Buffer.from('FAKE_JPEG_BYTES').toString('base64') }],
+        output_format: parsed.output_format ?? 'jpeg',
+        usage: { input_tokens: 10, output_tokens: 4000 },
+      });
+    }
+    if (url.startsWith('/v1/images/content/')) {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      return res.end(Buffer.from('FAKE_PNG_BYTES'));
     }
     if (url.endsWith('/v1/audio/speech')) {
       speeches += 1;
@@ -169,6 +187,7 @@ const radio = spawn(process.execPath, ['server/index.js'], {
     EREBINE_MUSIC_ENDPOINT: 'music',
     EREBINE_SPEECH_ENDPOINT: 'talk',
     EREBINE_CHAT_ENDPOINT: 'chat',
+    EREBINE_IMAGE_ENDPOINT: 'images',
     DURATION_SECONDS: '30',
     LOOKAHEAD: '2',
     TRACKS_PER_HOUR: String(CAP),
@@ -260,7 +279,7 @@ try {
     return s.upcoming.some((t) => t.station === 'deep-focus') ? s : null;
   });
   check('queue refilled from the new station', s4.upcoming.some((t) => t.station === 'deep-focus'));
-  const sentPrompt = seen[seen.length - 1]?.prompt ?? '';
+  const sentPrompt = seen.filter((r) => !r.image).at(-1)?.prompt ?? '';
   check('new station sends its own style prompt', /ambient|micro-house|neo-classical/.test(sentPrompt), sentPrompt.slice(0, 40));
 
   // 5. A listener request jumps the queue and round-trips correctly.
@@ -376,6 +395,19 @@ try {
   // not a fixed stage template.
   const djBriefs = chatBriefs.filter((b) => /radio DJ/i.test(b) || /seconds in|seconds typical|queue behind|Recently aired/i.test(b));
   check('DJ briefs carry live situation', djBriefs.length >= 1 && /seconds|queue|recently aired|buffer/i.test(djBriefs.join(' ')), `${djBriefs.length} briefs`);
+
+  // Album art lands in the background and is exposed on the track view.
+  const withArt = await waitFor('album art generated', async () => {
+    const s = await state();
+    return s.library.find((t) => t.artUrl) ? s : null;
+  });
+  check('track exposes artUrl', Boolean(withArt.library.find((t) => t.artUrl)?.artUrl));
+  const artTrack = withArt.library.find((t) => t.artUrl);
+  const artRes = await fetch(`http://localhost:${RADIO}${artTrack.artUrl}`);
+  check('art route serves bytes', artRes.status === 200 && (await artRes.arrayBuffer()).byteLength > 0);
+  const art404 = await fetch(`http://localhost:${RADIO}/art/00000000-0000-0000-0000-000000000000`);
+  check('unknown art id 404', art404.status === 404);
+  check('art prompt mentions the track', seen.some((r) => r.image?.prompt?.includes(artTrack.title)), `images=${images}`);
 } catch (err) {
   check('test run completed', false, err.message);
   console.log('--- radio stdout/stderr ---\n' + radioLog);

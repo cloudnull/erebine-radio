@@ -21,8 +21,8 @@ ensureDataDirs();
 const db = new DatabaseSync(config.dbPath);
 db.exec('PRAGMA journal_mode = WAL');
 db.exec('PRAGMA busy_timeout = 4000');
-// Migration: existing databases predate the signed-URL columns.
-for (const [name, decl] of [['source_url', 'TEXT'], ['source_expires_at', 'INTEGER']]) {
+// Migration: existing databases predate the signed-URL and art columns.
+for (const [name, decl] of [['source_url', 'TEXT'], ['source_expires_at', 'INTEGER'], ['art_filename', 'TEXT']]) {
   try {
     db.exec(`ALTER TABLE tracks ADD COLUMN ${name} ${decl}`);
   } catch {
@@ -53,7 +53,8 @@ db.exec(`
     state         TEXT NOT NULL DEFAULT 'ready',
     created_at    REAL NOT NULL,
     source_url    TEXT,
-    source_expires_at INTEGER
+    source_expires_at INTEGER,
+    art_filename  TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_tracks_station ON tracks(station, state, created_at);
 
@@ -156,12 +157,18 @@ export const store = {
   },
   get: (id) => trackById.get(id) ?? null,
   mark: (id, state, error = null) => markTrack.run(state, error, id),
+  /** Attach a generated album-art file to a track row. */
+  setArt(id, filename) {
+    const info = db.prepare('UPDATE tracks SET art_filename = ? WHERE id = ?').run(filename, id);
+    return info.changes > 0;
+  },
 
   /** Remove a rendered track whose station is no longer current. */
   dropTrack(id) {
     const row = this.get(id);
     if (!row) return false;
     if (row.filename) fs.rm(path.join(config.trackDir, path.basename(row.filename)), { force: true }, () => {});
+    if (row.art_filename) fs.rm(path.join(config.artDir, path.basename(row.art_filename)), { force: true }, () => {});
     if (row.intro) {
       try {
         const intro = JSON.parse(row.intro);

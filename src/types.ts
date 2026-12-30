@@ -11,6 +11,7 @@ export type Track = {
   channels: number | null;
   outputFormat: string;
   url: string;
+  artUrl: string | null;
   introUrl: string | null;
   introText: string | null;
   tokensIn: number;

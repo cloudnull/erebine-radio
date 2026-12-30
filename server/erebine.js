@@ -289,6 +289,41 @@ export async function createStation(concept) {
   };
 }
 
+/**
+ * Generate one album-art image. Returns { buffer, meta }. Art is decorative:
+ * callers treat any failure as "no art", never as a lost track.
+ * `responseFormat: 'url'` returns a signed URL (same ~1 hour lifetime as
+ * music URLs); the caller downloads once and caches locally.
+ */
+export async function generateImage({ prompt, size = '1024x1024', responseFormat = 'b64_json', outputFormat = 'jpeg' }) {
+  const res = await timedFetch(
+    config.imageUrl,
+    {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({ prompt: String(prompt).slice(0, 32000), size, response_format: responseFormat, output_format: outputFormat, n: 1 }),
+    },
+    config.imageTimeoutMs,
+  );
+  if (!res.ok) throw await errorFrom(res);
+  const json = await res.json();
+  const item = json?.data?.[0];
+  const meta = {
+    outputFormat: json?.output_format ?? outputFormat,
+    size: json?.size ?? size,
+    tokensInput: json?.usage?.input_tokens ?? 0,
+    tokensOutput: json?.usage?.output_tokens ?? 0,
+  };
+  if (responseFormat === 'url') {
+    if (!item?.url) throw new ErebineError('Image response carried no signed URL', { status: 502, code: 'output_invalid' });
+    const img = await timedFetch(item.url, {}, config.imageTimeoutMs);
+    if (!img.ok) throw new ErebineError(`Signed image URL fetch failed: ${img.status}`, { status: 502, code: 'source_fetch_failed' });
+    return { buffer: Buffer.from(await img.arrayBuffer()), meta };
+  }
+  if (!item?.b64_json) throw new ErebineError('Image response carried no image', { status: 502, code: 'output_invalid' });
+  return { buffer: Buffer.from(item.b64_json, 'base64'), meta };
+}
+
 /** Capability object for the music endpoint, so limits come from the API not from here. */
 export async function musicCapability() {
   const res = await timedFetch(

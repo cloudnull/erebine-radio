@@ -294,6 +294,34 @@ app.get('/audio/intro/:file', (req, res) => {
   sendAudio(path.join(config.introDir, name), res);
 });
 
+// Album art, addressed by track id. Art is generated in the background, so a
+// missing file is normal while it renders — the UI falls back to station art.
+const SAFE_ID = /^[0-9a-f-]{36}$/i;
+app.get('/art/:id', (req, res) => {
+  const id = String(req.params.id);
+  if (!SAFE_ID.test(id)) return res.status(400).end();
+  const row = store.get(id);
+  if (!row?.art_filename) return res.status(404).end();
+  const file = path.join(config.artDir, path.basename(row.art_filename));
+  if (!fs.existsSync(file)) return res.status(404).end();
+  res.set('Cache-Control', 'public, max-age=86400, immutable');
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.type(path.extname(file) === '.jpg' || path.extname(file) === '.jpeg' ? 'image/jpeg' : 'image/png');
+  res.sendFile(file, { maxAge: '1d', immutable: true });
+});
+
+// Station fallback art, generated once per station on demand.
+app.get('/art/station/:id', async (req, res) => {
+  const station = stationById(String(req.params.id));
+  if (!station) return res.status(404).end();
+  const { ensureStationArt } = await import('./art.js');
+  const file = await ensureStationArt(station);
+  if (!file) return res.status(404).end();
+  res.set('Cache-Control', 'public, max-age=86400, immutable');
+  res.type('image/png');
+  res.sendFile(path.join(config.artDir, file), { maxAge: '1d', immutable: true });
+});
+
 // ---- push ----------------------------------------------------------------
 
 app.get('/api/events', (req, res) => {
