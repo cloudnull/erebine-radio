@@ -6,14 +6,16 @@
  *      requests, so seeking works and playback does not stall.
  */
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { config, ensureDataDirs } from './config.js';
 import { store } from './db.js';
 import { engine, view } from './engine.js';
-import { STATIONS } from './stations.js';
-import { listEndpoints, musicCapability, ErebineError } from './erebine.js';
-import { fillerFor } from './filler.js';
+import { STATIONS, allStations, registerStation, unregisterStation, nextDial } from './stations.js';
+import { listEndpoints, musicCapability, createStation, ErebineError } from './erebine.js';
+import { stationById } from './stations.js';
+import { fillerFor, markFillerSpoken } from './filler.js';
 
 ensureDataDirs();
 
@@ -39,8 +41,46 @@ const fail = (res, err) => {
 app.get('/api/state', (req, res) => res.json(engine.snapshot()));
 
 app.get('/api/stations', (req, res) =>
-  res.json({ data: STATIONS.map(({ id, name, dial, blurb }) => ({ id, name, dial, blurb })) }),
+  res.json({ data: allStations().map(({ id, name, dial, blurb, custom }) => ({ id, name, dial, blurb, custom: Boolean(custom) })) }),
 );
+
+/**
+ * Design a new station from plain words via the chat endpoint. Returns the
+ * station and switches to it, so the dial answers immediately.
+ */
+app.post('/api/stations', async (req, res) => {
+  if (!config.hasChat) {
+    return res.status(400).json({ error: { message: 'Set EREBINE_CHAT_ENDPOINT to create stations from prompts', code: 'chat_endpoint_required' } });
+  }
+  const concept = String(req.body?.concept ?? '').trim().slice(0, 400);
+  if (concept.length < 4) return res.status(400).json({ error: { message: 'Describe the station in a few words', param: 'concept' } });
+  try {
+    const spec = await createStation(concept);
+    const station = {
+      id: `custom-${crypto.randomUUID().slice(0, 8)}`,
+      dial: nextDial(),
+      ...spec,
+      custom: true,
+    };
+    store.addCustomStation(station);
+    registerStation(station);
+    engine.setStation(station.id);
+    res.status(201).json({ station: { id: station.id, name: station.name, dial: station.dial, blurb: station.blurb, custom: true } });
+  } catch (err) {
+    fail(res, err);
+  }
+});
+
+/** Remove a listener-created station (built-ins are permanent). */
+app.delete('/api/stations/:id', (req, res) => {
+  const id = String(req.params.id);
+  if (!id.startsWith('custom-')) return res.status(400).json({ error: { message: 'Built-in stations cannot be deleted' } });
+  const removed = store.removeCustomStation(id) || unregisterStation(id);
+  if (!removed) return res.status(404).json({ error: { message: 'Unknown station' } });
+  unregisterStation(id);
+  if (engine.station === id) engine.setStation(STATIONS[0].id);
+  res.json({ ok: true });
+});
 
 /** Redacted config: what the frontend needs to explain itself, never the key. */
 app.get('/api/endpoint', (req, res) =>
@@ -162,12 +202,20 @@ app.get('/api/capability', async (req, res) => {
 app.get('/api/filler', async (req, res) => {
   if (!config.hasSpeech || !config.dj.enabled) return res.json({ clips: [] });
   try {
-    const clips = await fillerFor(String(req.query.station ?? engine.stationInfo.id));
+    const station = stationById(String(req.query.station ?? '')) ?? engine.stationInfo;
+    const clips = await fillerFor(station, engine.renderEstimate);
     res.json({ clips: clips.map((c) => ({ url: `/audio/intro/${c.file}`, text: c.text })) });
   } catch (err) {
     // Silence beats a broken click: the player just starts with music.
     res.json({ clips: [] });
   }
+});
+
+/** Lets the player report an aired clip, so pools refresh as they run dry. */
+app.post('/api/filler/spoken', (req, res) => {
+  const id = String(req.body?.station ?? '');
+  if (stationById(id)) markFillerSpoken(id);
+  res.json({ ok: true });
 });
 
 // ---- audio ---------------------------------------------------------------

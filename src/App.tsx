@@ -38,8 +38,8 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [armed, setArmed] = useState(false);
   const [tab, setTab] = useState<'queue' | 'library' | 'lyrics'>('queue');
-  const [prompt, setPrompt] = useState('');
-  const [prompting, setPrompting] = useState(false);
+  const [concept, setConcept] = useState('');
+  const [creating, setCreating] = useState(false);
 
   const stateRef = useRef<State | null>(null);
   stateRef.current = state;
@@ -130,22 +130,6 @@ export default function App() {
     }
   };
 
-  const request = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!prompt.trim()) return;
-    setPrompting(true);
-    try {
-      await json('/api/request', { method: 'POST', body: JSON.stringify({ prompt: prompt.trim() }) });
-      setNotice('Requested — that one goes in next.');
-      setPrompt('');
-      takeOver();
-    } catch (err) {
-      setNotice((err as Error).message);
-    } finally {
-      setPrompting(false);
-    }
-  };
-
   const togglePause = async () => {
     const next = !state?.paused;
     setArmed(true);
@@ -163,6 +147,34 @@ export default function App() {
         const nxt = stateRef.current?.upcoming.find((t) => t.id !== currentId.current);
         if (nxt) player.play(nxt);
       }
+    } catch (err) {
+      setNotice((err as Error).message);
+    }
+  };
+
+  const createStation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!concept.trim()) return;
+    setCreating(true);
+    try {
+      await json('/api/stations', { method: 'POST', body: JSON.stringify({ concept: concept.trim() }) });
+      const b = (await json('/api/stations')) as { data: Station[] };
+      setStations(b.data);
+      setNotice('New station on the dial — you are tuned in.');
+      setConcept('');
+      takeOver();
+    } catch (err) {
+      setNotice((err as Error).message);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const removeStation = async (id: string) => {
+    try {
+      await json(`/api/stations/${id}`, { method: 'DELETE' });
+      const b = (await json('/api/stations')) as { data: Station[] };
+      setStations(b.data);
     } catch (err) {
       setNotice((err as Error).message);
     }
@@ -218,18 +230,35 @@ export default function App() {
 
           <div className="stations" role="radiogroup" aria-label="Stations">
             {stations.map((s) => (
-              <button
-                key={s.id}
-                role="radio"
-                aria-checked={s.id === state?.station.id}
-                className={`station ${s.id === state?.station.id ? 'on' : ''}`}
-                onClick={() => flip(s.id)}
-              >
-                <span className="station-dial">{s.dial}</span>
-                <span className="station-name">{s.name}</span>
-              </button>
+              <div key={s.id} className="station-slot">
+                <button
+                  role="radio"
+                  aria-checked={s.id === state?.station.id}
+                  className={`station ${s.id === state?.station.id ? 'on' : ''}`}
+                  onClick={() => flip(s.id)}
+                >
+                  <span className="station-dial">{s.dial}</span>
+                  <span className="station-name">{s.name}</span>
+                </button>
+                {s.custom && (
+                  <button className="station-x" title="Remove station" onClick={() => removeStation(s.id)}>
+                    ×
+                  </button>
+                )}
+              </div>
             ))}
           </div>
+
+          <form className="request" onSubmit={createStation}>
+            <input
+              value={concept}
+              onChange={(e) => setConcept(e.target.value)}
+              maxLength={400}
+              placeholder="New station: rainy jazz for a bookshop…"
+              aria-label="Describe a new station"
+            />
+            <button disabled={creating || !concept.trim()}>{creating ? '…' : 'CREATE'}</button>
+          </form>
         </section>
 
         <section className="panel now">
@@ -352,16 +381,6 @@ export default function App() {
             </div>
           )}
 
-          <form className="request" onSubmit={request}>
-            <input
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              maxLength={512}
-              placeholder="Request a style: 90s trip-hop, 84 BPM, minor…"
-              aria-label="Request a style"
-            />
-            <button disabled={prompting || !prompt.trim()}>{prompting ? '…' : 'ASK'}</button>
-          </form>
         </section>
       </main>
 

@@ -64,6 +64,18 @@ db.exec(`
     created_at REAL NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS custom_stations (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    dial             TEXT NOT NULL,
+    blurb            TEXT NOT NULL,
+    styles           TEXT NOT NULL,
+    moods            TEXT NOT NULL,
+    words            TEXT NOT NULL,
+    instrumental_bias REAL NOT NULL DEFAULT 0.3,
+    created_at       REAL NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -175,6 +187,37 @@ export const store = {
       }
     }
     return dropped;
+  },
+
+  /** Prompt-created stations, in creation order. */
+  customStations() {
+    return db
+      .prepare('SELECT * FROM custom_stations ORDER BY created_at ASC')
+      .all()
+      .map((r) => ({
+        id: r.id,
+        name: r.name,
+        dial: r.dial,
+        blurb: r.blurb,
+        styles: JSON.parse(r.styles),
+        moods: JSON.parse(r.moods),
+        words: JSON.parse(r.words),
+        instrumentalBias: r.instrumental_bias,
+        custom: true,
+      }));
+  },
+  addCustomStation(s) {
+    db.prepare(
+      `INSERT INTO custom_stations (id, name, dial, blurb, styles, moods, words, instrumental_bias, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      s.id, s.name, s.dial, s.blurb,
+      JSON.stringify(s.styles), JSON.stringify(s.moods), JSON.stringify(s.words),
+      s.instrumentalBias ?? 0.3, Date.now() / 1000,
+    );
+  },
+  removeCustomStation(id) {
+    return db.prepare('DELETE FROM custom_stations WHERE id = ?').run(id).changes > 0;
   },
 
   /** Rolling spend, for the on-air meter. */

@@ -8,7 +8,7 @@
  * as "104 BPM" (a range or an "around 90 BPM" leaves the tempo to the model).
  */
 
-/** @typedef {{id:string,name:string,dial:string,blurb:string,styles:string[],moods:string[],instrumentalBias:number,words:string[]}} Station */
+/** @typedef {{id:string,name:string,dial:string,blurb:string,styles:string[],moods:string[],instrumentalBias:number,words:string[],custom?:boolean}} Station */
 
 /** @type {Station[]} */
 export const STATIONS = [
@@ -126,7 +126,32 @@ export const STATIONS = [
   },
 ];
 
-export const stationById = (id) => STATIONS.find((s) => s.id === id) ?? null;
+/**
+ * Listener-created stations live in SQLite and are registered here at boot, so
+ * stations.js stays a pure data module with no DB dependency of its own.
+ */
+const custom = new Map();
+
+export const allStations = () => [...STATIONS, ...custom.values()];
+
+export const stationById = (id) => allStations().find((s) => s.id === id) ?? null;
+
+export function registerStation(station) {
+  custom.set(station.id, station);
+  return station;
+}
+
+export function unregisterStation(id) {
+  return custom.delete(id);
+}
+
+/** Next free FM slot above the built-ins, e.g. 110.3. */
+export function nextDial() {
+  const used = allStations().map((s) => Number(s.dial)).filter(Number.isFinite);
+  let d = 110.3;
+  while (used.includes(d)) d = Math.round((d + 0.4) * 10) / 10;
+  return d.toFixed(1);
+}
 
 /**
  * A small original lyric bank, tagged by mood, so lyrics fit the station.

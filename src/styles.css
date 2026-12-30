@@ -282,7 +282,39 @@ body {
   margin-top: 14px;
 }
 
+.station-slot {
+  position: relative;
+  display: flex;
+}
+
+.station-x {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 17px;
+  height: 17px;
+  line-height: 1;
+  border-radius: 4px;
+  border: 1px solid var(--edge);
+  background: #0d1012;
+  color: var(--dim);
+  font-size: 12px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s;
+}
+.station-slot:hover .station-x {
+  opacity: 1;
+}
+.station-x:hover {
+  color: var(--red);
+  border-color: var(--red);
+}
+
 .station {
+  /* Fills the slot so every button stays the same size, custom or built-in. */
+  flex: 1;
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -312,6 +344,9 @@ body {
 .station-name {
   font-size: 12.5px;
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---- now playing ------------------------------------------------------ */

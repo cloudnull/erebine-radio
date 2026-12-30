@@ -24,6 +24,7 @@ const FAKE_MP3 = Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00'), 
 let generations = 0;
 let speeches = 0;
 const seen = [];
+let chats = 0;
 let failFirst = true;
 
 const upstream = http.createServer((req, res) => {
@@ -42,6 +43,7 @@ const upstream = http.createServer((req, res) => {
         data: [
           { id: 'e1', slug: 'music', task_mode: 'music_generation', status: 'active' },
           { id: 'e2', slug: 'talk', task_mode: 'speech', status: 'active' },
+          { id: 'e3', slug: 'chat', task_mode: 'generate', status: 'active' },
         ],
       });
     }
@@ -70,6 +72,16 @@ const upstream = http.createServer((req, res) => {
       speeches += 1;
       res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
       return res.end(Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00'), Buffer.alloc(512, 9)]));
+    }
+    if (url.endsWith('/v1/chat/completions')) {
+      chats += 1;
+      const p = JSON.parse(body || '{}');
+      const sys = p.messages?.[0]?.content ?? '';
+      // Station-design asks for JSON; lyric-writing asks for section tags.
+      const content = /radio stations/i.test(sys)
+        ? '{"name":"Test FM","blurb":"a test vibe for testing","styles":["test style, 90 BPM, A minor, instrumental, calm"],"moods":["calm"],"words":["Test"],"instrumentalBias":0.9}'
+        : '[Verse]\nlyric line one here\nlyric line two here\n[Chorus]\nchorus line here';
+      return send(200, { choices: [{ message: { content } }] });
     }
     send(404, { error: { message: `fake upstream: no route ${url}` } });
   });
@@ -136,6 +148,7 @@ const radio = spawn(process.execPath, ['server/index.js'], {
     EREBINE_PROJECT_ID: 'proj_TEST',
     EREBINE_MUSIC_ENDPOINT: 'music',
     EREBINE_SPEECH_ENDPOINT: 'talk',
+    EREBINE_CHAT_ENDPOINT: 'chat',
     DURATION_SECONDS: '30',
     LOOKAHEAD: '2',
     TRACKS_PER_HOUR: String(CAP),
@@ -208,13 +221,13 @@ try {
   // tracks appear.
   const flip = await api('/api/station', { method: 'POST', body: JSON.stringify({ id: 'deep-focus' }) });
   check('station flip accepted', flip.status === 200 && flip.body.station.id === 'deep-focus');
-  const newFiller = await api('/api/filler?station=deep-focus');
-  check('new-station filler ready for the gap', (newFiller.body?.clips?.length ?? 0) >= 1, `${newFiller.body?.clips?.length} clips`);
-  const s4 = await waitFor('new-station track', async () => {
-    const s = await state();
-    return s.upcoming.some((t) => t.station === 'deep-focus') ? s : null;
+  // Filler regenerates in the background (never blocks the caller), so wait
+  // for the new-station pool rather than expecting it on the first call.
+  const newFiller = await waitFor('new-station filler pool', async () => {
+    const r = await api('/api/filler?station=deep-focus');
+    return (r.body?.clips?.length ?? 0) >= 1 ? r.body : null;
   });
-  check('queue refilled from the new station', s4.upcoming.some((t) => t.station === 'deep-focus'));
+  check('new-station filler ready for the gap', (newFiller.clips?.length ?? 0) >= 1, `${newFiller.clips?.length} clips`);
   const s4 = await waitFor('new-station track', async () => {
     const s = await state();
     return s.upcoming.some((t) => t.station === 'deep-focus') ? s : null;
@@ -294,6 +307,21 @@ try {
   const all = JSON.stringify(await state()) + JSON.stringify((await api('/api/endpoint')).body);
   check('api key absent from every response', !all.includes('ere_test_test'));
   check('DJ voice used over the run', speeches >= 1, `speeches=${speeches}`);
+
+  // 11. Prompt-created station: design via chat, register, tune in, delete.
+  const created = await api('/api/stations', { method: 'POST', body: JSON.stringify({ concept: 'a test vibe' }) });
+  check('station created from prompt', created.status === 201 && created.body.station?.name === 'Test FM', JSON.stringify(created.body)?.slice(0, 90));
+  const list = (await api('/api/stations')).body.data;
+  check('created station listed as custom', list.some((s) => s.id === created.body.station?.id && s.custom === true));
+  check('created station got a dial slot', /^11\d\.\d$/.test(created.body.station?.dial ?? ''), created.body.station?.dial);
+  const tuned = await api('/api/station', { method: 'POST', body: JSON.stringify({ id: created.body.station.id }) });
+  check('created station tunable', tuned.status === 200 && tuned.body.station.name === 'Test FM');
+  const builtInDel = await api('/api/stations/night-drive', { method: 'DELETE' });
+  check('built-in station protected', builtInDel.status === 400);
+  const del = await api(`/api/stations/${created.body.station.id}`, { method: 'DELETE' });
+  check('created station deletable', del.status === 200);
+  check('deleted station gone from list', !(await api('/api/stations')).body.data.some((s) => s.id === created.body.station.id));
+  check('station design used the chat endpoint', chats >= 1, `chats=${chats}`);
 } catch (err) {
   check('test run completed', false, err.message);
   console.log('--- radio stdout/stderr ---\n' + radioLog);
@@ -303,5 +331,5 @@ try {
   await rmQuiet(DATA);
 }
 
-console.log(`\ngenerations=${generations} speeches=${speeches} failures=${failures}`);
+console.log(`\ngenerations=${generations} speeches=${speeches} chats=${chats} failures=${failures}`);
 process.exit(failures ? 1 : 0);

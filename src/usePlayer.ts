@@ -215,6 +215,10 @@ export function usePlayer(
   const playFiller = useCallback(
     (clips: Clip[]) => {
       if (!clips.length) return;
+      // Only ever reached from a user gesture (or its follow-on), so arming here
+      // is legitimate — and required, or a track arriving after the clips ends
+      // would hit play()'s armed gate and stay silent.
+      armed.current = true;
       filler.current = { clips, i: 0 };
       fillingRef.current = true;
       setFilling(true);

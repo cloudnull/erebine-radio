@@ -24,6 +24,7 @@ export type Station = {
   name: string;
   dial: string;
   blurb: string;
+  custom?: boolean;
 };
 
 export type State = {

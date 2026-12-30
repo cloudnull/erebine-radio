@@ -67,6 +67,30 @@ async function timedFetch(url, init, timeoutMs) {
   }
 }
 
+/**
+ * Chat call that returns text. Reasoning models sometimes spend the whole
+ * budget on hidden reasoning and return content: null, so a null reply gets one
+ * retry at double the token budget before anyone gives up on it.
+ */
+async function chatText(messages, { maxTokens = 400, temperature = 0.95, timeoutMs }) {
+  for (const budget of [maxTokens, maxTokens * 2]) {
+    const res = await timedFetch(
+      `${config.apiBase}/${config.projectId}/${config.chatEndpoint}/v1/chat/completions`,
+      {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ model: 'chat', max_tokens: budget, temperature, reasoning_effort: 'low', messages }),
+      },
+      timeoutMs,
+    );
+    if (!res.ok) throw await errorFrom(res);
+    const json = await res.json();
+    const content = json?.choices?.[0]?.message?.content;
+    if (content) return String(content);
+  }
+  throw new ErebineError('Chat model returned no content', { status: 502 });
+}
+
 async function errorFrom(res) {
   const retryAfter = retryAfterMs(res);
   let body = null;
@@ -151,35 +175,83 @@ export async function speak(text) {
  * caller-handled fallback to the built-in lyric bank, never a dead air.
  */
 export async function writeLyrics({ prompt, duration }) {
-  const res = await timedFetch(
-    `${config.apiBase}/${config.projectId}/${config.chatEndpoint}/v1/chat/completions`,
-    {
-      method: 'POST',
-      headers: headers(),
-      body: JSON.stringify({
-        model: 'chat',
-        max_tokens: 500,
-        temperature: 1.0,
-        messages: [
-          {
-            role: 'system',
-            content:
-              'You write lyrics for generated songs. Reply with lyrics ONLY: section tags on their own lines from [Intro] [Verse] [Pre-Chorus] [Chorus] [Bridge] [Outro], no title, no commentary, no stage directions, no brackets other than those tags. Aim for a song of about ' +
-              Math.round(duration) +
-              ' seconds.',
-          },
-          { role: 'user', content: `Write lyrics for a song in this style: ${prompt}` },
-        ],
-      }),
-    },
-      Math.min(config.speechTimeoutMs * 2, 90_000),
+  const text = await chatText(
+    [
+      {
+        role: 'system',
+        content:
+          'You write lyrics for generated songs. Reply with lyrics ONLY: section tags on their own lines from [Intro] [Verse] [Pre-Chorus] [Chorus] [Bridge] [Outro], no title, no commentary, no stage directions, no brackets other than those tags. Aim for a song of about ' +
+          Math.round(duration) +
+          ' seconds.',
+      },
+      { role: 'user', content: `Write lyrics for a song in this style: ${prompt}` },
+    ],
+    { maxTokens: 700, temperature: 1.0, timeoutMs: Math.min(config.speechTimeoutMs * 2, 90_000) },
   );
-  if (!res.ok) throw await errorFrom(res);
-  const json = await res.json();
-  const text = json?.choices?.[0]?.message?.content ?? '';
-  const lyrics = String(text).replace(/^```(?:\w*)?/gm, '').replace(/```$/gm, '').trim();
+  const lyrics = text.replace(/^```(?:\w*)?/gm, '').replace(/```$/gm, '').trim();
   if (lyrics.length < 20) throw new ErebineError('Lyric model returned nothing usable', { status: 502 });
   return lyrics.slice(0, 4096);
+}
+
+/**
+ * Short spoken patter from the chat endpoint: plain text, roughly 2.5 words per
+ * second of speech. Quick by design, and never used where silence would do less
+ * damage than a delay — callers fall back to written copy.
+ */
+export async function writeDJTalk({ brief }) {
+  const text = await chatText(
+    [
+      {
+        role: 'system',
+        content:
+          'You write one-shot spoken lines for an AI music radio DJ. Plain text only: no quotes, no emoji, no markdown, no stage directions, no invented song titles or facts. Sound like a live DJ talking to one listener, never like an announcement reel.',
+      },
+      { role: 'user', content: brief },
+    ],
+    { maxTokens: 400, temperature: 0.95, timeoutMs: Math.min(config.speechTimeoutMs * 2, 60_000) },
+  );
+  const out = text.replace(/^["'“]+|["'”]+$/g, '').trim();
+  if (!out) throw new ErebineError('DJ talk model returned nothing', { status: 502 });
+  return out.slice(0, 1200);
+}
+
+/**
+ * Turn a plain-words idea ("driving synthwave for a 2am highway") into a full
+ * station definition: name, blurb, three varied style prompts in the order
+ * ACE-Step reads best, moods and words for titling, and an instrumental bias.
+ */
+export async function createStation(concept) {
+  const raw = await chatText(
+    [
+      {
+        role: 'system',
+        content:
+          'You design radio stations for an AI music generator. Reply with JSON only, no markdown fences: {"name":"<=24 chars","blurb":"<=90 chars vibe","styles":["three style prompts","each <=500 chars","genre and subgenre, tempo as one number like 104 BPM, key, instruments, voice or instrumental, production, mood, era — comma separated attributes, not sentences"],"moods":["3 short lowercase mood words"],"words":["8 title words"],"instrumentalBias":0.0}. instrumentalBias is 0-1, share of tracks with no vocals.',
+      },
+      { role: 'user', content: `Design a station: ${concept}` },
+    ],
+    { maxTokens: 1400, temperature: 0.9, timeoutMs: Math.min(config.speechTimeoutMs * 3, 90_000) },
+  );
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new ErebineError('Station model returned no JSON', { status: 502 });
+  let parsed;
+  try {
+    parsed = JSON.parse(raw.slice(start, end + 1));
+  } catch {
+    throw new ErebineError('Station model returned malformed JSON', { status: 502 });
+  }
+  const styles = Array.isArray(parsed.styles) ? parsed.styles.map((s) => String(s).slice(0, 512)).filter(Boolean) : [];
+  if (styles.length < 1) throw new ErebineError('Station model returned no style prompts', { status: 502 });
+  const bias = Number(parsed.instrumentalBias);
+  return {
+    name: String(parsed.name || concept).slice(0, 24),
+    blurb: String(parsed.blurb || '').slice(0, 90),
+    styles: styles.slice(0, 4),
+    moods: (Array.isArray(parsed.moods) ? parsed.moods : []).map((m) => String(m).toLowerCase()).slice(0, 6),
+    words: (Array.isArray(parsed.words) ? parsed.words : []).map((w) => String(w)).slice(0, 12),
+    instrumentalBias: Number.isFinite(bias) ? Math.min(1, Math.max(0, bias)) : 0.3,
+  };
 }
 
 /** Capability object for the music endpoint, so limits come from the API not from here. */

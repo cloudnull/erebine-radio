@@ -15,7 +15,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { config } from './config.js';
 import { store } from './db.js';
-import { STATIONS, stationById, LYRIC_BANK, DJ_OPENERS, DJ_STATION_CHANGES } from './stations.js';
+import { STATIONS, stationById, registerStation, unregisterStation, nextDial, allStations, LYRIC_BANK, DJ_OPENERS, DJ_STATION_CHANGES } from './stations.js';
 import { generateTrack, speak, writeLyrics, ErebineError } from './erebine.js';
 import { warmFiller } from './filler.js';
 
@@ -42,6 +42,8 @@ class RadioEngine {
     this.capacityRetryAt = 0;
     /** Skip timestamps, pruned to the rolling hour. Soft limit; resets on restart. */
     this.skips = [];
+    /** EMA of measured render seconds; drives how long filler talk should run. */
+    this.renderAvgSec = 0;
     this.timers = new Set();
     this.subscribers = new Set();
   }
@@ -63,7 +65,7 @@ class RadioEngine {
     // talks over the gap with filler clips until this station renders.
     this.upcoming = [];
     this.announceNext = 'station';
-    warmFiller(next.id);
+    warmFiller(next, this.renderEstimate);
     this.kick();
     return { id: next.id, name: next.name, dial: next.dial, blurb: next.blurb };
   }
@@ -109,11 +111,21 @@ class RadioEngine {
     return track;
   }
 
+  /**
+   * Expected wall-clock seconds to render one track. Measured when we have
+   * data; before that, a conservative guess (XL SFT took ~17s for 10s of audio
+   * and ~45s for 150s — fixed overhead dominates, so don't scale with length).
+   */
+  get renderEstimate() {
+    if (this.renderAvgSec) return Math.min(240, Math.round(this.renderAvgSec));
+    return Math.max(15, Math.round(config.durationSeconds * 0.35));
+  }
+
   heartbeat(listeners) {
     this.listeners = listeners;
     this.lastBeat = nowSec();
-    // First listener warms the talking-head clips so ON AIR is instant.
-    if (this.listeners > 0) warmFiller(this.stationInfo.id);
+    // First listener warms the talking-head pool so ON AIR is instant.
+    if (this.listeners > 0) warmFiller(this.stationInfo, this.renderEstimate);
     this.kick();
   }
 
@@ -211,6 +223,8 @@ class RadioEngine {
 
   start() {
     store.requeueStale();
+    // Listener-created stations live in SQLite; register them so the dial has them.
+    for (const s of store.customStations()) registerStation(s);
     // Restore yesterday's library so a restart resumes a real station.
     const restored = store.readyForStation(this.stationInfo.id, config.lookahead);
     for (const t of restored) if (!this.upcoming.includes(t.id)) this.upcoming.push(t.id);
@@ -281,11 +295,14 @@ class RadioEngine {
     let job = null;
     try {
       job = await this.nextJob();
+      const t0 = Date.now();
       const { buffer, meta } = await generateTrack({
         prompt: job.prompt,
         lyrics: job.lyrics,
         duration: job.duration,
       });
+      const sec = (Date.now() - t0) / 1000;
+      this.renderAvgSec = this.renderAvgSec ? this.renderAvgSec * 0.7 + sec * 0.3 : sec;
       // output_format comes off the wire; keep it from steering the write path.
       const fmt = /^[a-z0-9]{1,10}$/i.test(meta.outputFormat ?? '') ? meta.outputFormat : 'mp3';
       const filename = `${id}.${fmt}`;
