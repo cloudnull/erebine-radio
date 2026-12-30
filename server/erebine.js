@@ -72,14 +72,20 @@ async function timedFetch(url, init, timeoutMs) {
  * budget on hidden reasoning and return content: null, so a null reply gets one
  * retry at double the token budget before anyone gives up on it.
  */
-async function chatText(messages, { maxTokens = 400, temperature = 0.95, timeoutMs }) {
-  for (const budget of [maxTokens, maxTokens * 2]) {
+async function chatText(messages, { maxTokens = 400, temperature = 0.95, timeoutMs, attempts = 2 }) {
+  // A reasoning model can spend the whole budget on hidden reasoning and
+  // return content: null. Retry at double the budget, then — for short
+  // replies that need no thinking at all — once more with reasoning off.
+  const plan = attempts >= 3
+    ? [{ budget: maxTokens, effort: 'low' }, { budget: maxTokens * 2, effort: 'low' }, { budget: maxTokens * 2, effort: 'none' }]
+    : [{ budget: maxTokens, effort: 'low' }, { budget: maxTokens * 2, effort: 'low' }];
+  for (const { budget, effort } of plan) {
     const res = await timedFetch(
       `${config.apiBase}/${config.projectId}/${config.chatEndpoint}/v1/chat/completions`,
       {
         method: 'POST',
         headers: headers(),
-        body: JSON.stringify({ model: 'chat', max_tokens: budget, temperature, reasoning_effort: 'low', messages }),
+        body: JSON.stringify({ model: 'chat', max_tokens: budget, temperature, reasoning_effort: effort, messages }),
       },
       timeoutMs,
     );
@@ -208,7 +214,7 @@ export async function writeDJTalk({ brief }) {
       },
       { role: 'user', content: brief },
     ],
-    { maxTokens: 90, temperature: 0.95, timeoutMs: Math.min(config.speechTimeoutMs * 2, 60_000) },
+    { maxTokens: 120, temperature: 0.95, timeoutMs: Math.min(config.speechTimeoutMs * 2, 60_000), attempts: 3 },
   );
   const out = text.replace(/^["'“]+|["'”]+$/g, '').trim();
   if (!out) throw new ErebineError('DJ talk model returned nothing', { status: 502 });

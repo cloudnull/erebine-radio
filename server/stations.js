@@ -328,6 +328,12 @@ export const DJ_OPENERS = [
   'Next up on {station}: {title}.',
   'From the {station} rotation — {title}.',
   'Right here on {station}, {title}.',
+  'Back with you on {station}. {title}.',
+  'Cutting fresh on {station} — {title}.',
+  'Only on {station}: {title}.',
+  'Set the dial and stay: {title} on {station}.',
+  '{station} keeps it coming — {title}.',
+  'This one was made for the dial: {title}.',
 ];
 
 /**
@@ -341,6 +347,12 @@ export const DJ_BRIDGES = [
   'That was {prev}. Up next on {station}: {title}.',
   'We had {prev}; now {title}. {station} keeps rolling.',
   'Out with {prev}, in with {title}. {station}.',
+  'You just heard {prev}. {title} takes over on {station}.',
+  'That one was {prev}. Now {title} — still {station}.',
+  'From {prev} straight into {title}. {station}.',
+  '{prev} done. {title} is next on {station}.',
+  'Rolling from {prev} into {title}. {station} on the air.',
+  'That was {prev}. Keep it on {station} — {title}.',
 ];
 
 export const DJ_STATION_CHANGES = [
@@ -350,6 +362,10 @@ export const DJ_STATION_CHANGES = [
   'New dial, new sound. Welcome to {station} — {blurb}',
   'We are moving you to {station}. {blurb}',
   '{station} takes over from here. {blurb}',
+  'Dial up to {station}. {blurb}',
+  'A change of frequency: {station}. {blurb}',
+  'You are moving to {station}. {blurb}',
+  '{station} has the dial now. {blurb}',
 ];
 
 /**

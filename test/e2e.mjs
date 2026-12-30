@@ -77,10 +77,14 @@ const upstream = http.createServer((req, res) => {
       chats += 1;
       const p = JSON.parse(body || '{}');
       const sys = p.messages?.[0]?.content ?? '';
-      // Station-design asks for JSON; lyric-writing asks for section tags.
+      const user = p.messages?.[1]?.content ?? '';
+      // Station-design asks for JSON; DJ talk asks for spoken beats;
+      // lyric-writing asks for section tags.
       const content = /radio stations/i.test(sys)
         ? '{"name":"Test FM","blurb":"a test vibe for testing","styles":["test style, 90 BPM, A minor, instrumental, calm"],"moods":["calm"],"words":["Test"],"instrumentalBias":0.9}'
-        : '[Verse]\nlyric line one here\nlyric line two here\n[Chorus]\nchorus line here';
+        : /radio DJ/i.test(sys)
+          ? `Fresh from the dial, here is the next one on the air. ${user.includes('Introduce the next song') ? 'Coming up right now.' : 'Still cutting it fresh for you.'}`
+          : '[Verse]\nlyric line one here\nlyric line two here\n[Chorus]\nchorus line here';
       return send(200, { choices: [{ message: { content } }] });
     }
     send(404, { error: { message: `fake upstream: no route ${url}` } });

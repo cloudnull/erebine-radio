@@ -16,7 +16,7 @@ import crypto from 'node:crypto';
 import { config } from './config.js';
 import { store } from './db.js';
 import { STATIONS, stationById, registerStation, unregisterStation, nextDial, allStations, LYRIC_BANK, DJ_OPENERS, DJ_STATION_CHANGES, DJ_BRIDGES } from './stations.js';
-import { generateTrack, speak, writeLyrics, ErebineError } from './erebine.js';
+import { generateTrack, speak, writeLyrics, writeDJTalk, ErebineError } from './erebine.js';
 import { warmFiller } from './filler.js';
 
 const HOUR = 3600;
@@ -42,6 +42,8 @@ class RadioEngine {
     this.capacityRetryAt = 0;
     /** Last DJ template used, so consecutive intros never repeat verbatim. */
     this.lastTemplate = null;
+    /** Last intro text spoken, so a fresh chat-written intro avoids it. */
+    this.lastIntroText = null;
     /** Skip timestamps, pruned to the rolling hour. Soft limit; resets on restart. */
     this.skips = [];
     /** EMA of measured render seconds; drives how long filler talk should run. */
@@ -453,13 +455,39 @@ class RadioEngine {
       template = pool[(pool.indexOf(template) + 1) % pool.length];
     }
     this.lastTemplate = template;
-    const text = fill(template, {
+    let text = fill(template, {
       station: station.name,
       title: job.title,
       blurb: station.blurb,
       prev: bridge?.title ?? '',
     });
     this.announceNext = null;
+    // Fresh intros when a chat endpoint is available: a template says the
+    // same thing every set. The template stays as the fallback — a lyric
+    // model failing must never cost a track.
+    if (config.hasChat) {
+      try {
+        const brief = [
+          `Station: ${station.name}. Vibe: ${station.blurb}`,
+          `Introduce the next song, "${job.title}". ${
+            bridge
+              ? `The previous song was "${bridge.title}" — bridge from it.`
+              : 'This is the first song of the set.'
+          }`,
+          this.lastIntroText
+            ? `Do not repeat this previous intro: ${this.lastIntroText}`
+            : '',
+          'One or two short spoken sentences, about 15 to 25 words. Name the song. Sound like a live DJ, not an announcement reel.',
+        ]
+          .filter(Boolean)
+          .join('\n');
+        const fresh = await writeDJTalk({ brief });
+        if (fresh && fresh.length > 8) text = fresh;
+      } catch {
+        /* keep the template */
+      }
+    }
+    this.lastIntroText = text;
     try {
       const buffer = await speak(text);
       const name = `${crypto.randomUUID()}.mp3`;

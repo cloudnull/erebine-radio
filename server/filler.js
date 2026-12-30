@@ -39,8 +39,53 @@ const varsFor = (station) => ({
 
 const metaKey = (stationId) => `filler:${stationId}`;
 const spokenKey = (stationId) => `fillerSpoken:${stationId}`;
+const bagKey = (stationId) => `fillerBag:${stationId}`;
+
+/** Shuffle-bag of bank line indexes per station: a station never repeats a
+ *  fallback line until the whole bank has aired, instead of the same line
+ *  for the same stage every pool. */
+const bagFor = (stationId, size) => {
+  try {
+    const raw = JSON.parse(store.getMeta(bagKey(stationId), '[]'));
+    if (Array.isArray(raw) && raw.length && raw.every((n) => Number.isInteger(n) && n >= 0 && n < size)) return raw;
+  } catch {
+    /* fresh bag */
+  }
+  const bag = Array.from({ length: size }, (_, i) => i);
+  for (let i = bag.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [bag[i], bag[j]] = [bag[j], bag[i]];
+  }
+  return bag;
+};
+const drawFromBag = (stationId, size) => {
+  const bag = bagFor(stationId, size);
+  const next = bag.shift() ?? 0;
+  store.setMeta(bagKey(stationId), JSON.stringify(bag));
+  return next;
+};
 
 const linesFor = (station) => DJ_FILLERS[station.id] ?? DJ_FILLERS.default;
+
+/**
+ * Human lanes for the chat-written clips: a concrete moment the DJ is
+ * riffing on, so two pools don't say the same thing in different words.
+ * Drawn without replacement per pool.
+ */
+const LANES = [
+  'the listener is driving somewhere with no destination',
+  'the listener just got home and the house is quiet',
+  'the listener is working late and the room is dark',
+  'the listener is cooking and the kitchen is the only lit room',
+  'the listener is walking somewhere and the weather is doing something',
+  'the listener is half-asleep and the radio is the only company',
+  'the listener is stuck in traffic and the light keeps changing',
+  'the listener is up too early and the street is empty',
+  'the listener is cleaning up and the radio is the soundtrack',
+  'the listener is in the car with the windows cracked',
+  'the listener is reading and does not want the music to start yet',
+  'the listener is between two plans and nowhere in particular',
+];
 
 /** The staged arc of a pool: welcome, vibe, teaser, human beat. */
 const arcFor = (station, renderSeconds) => {
@@ -50,13 +95,18 @@ const arcFor = (station, renderSeconds) => {
   // with monologue. The word budget is also the hard cap on a clip's length.
   const perClip = Math.min(12, Math.max(4, Math.round((renderSeconds || 30) / POOL_SIZE)));
   const target = Math.min(28, Math.max(10, Math.round(perClip * WORDS_PER_SEC)));
+  const lanes = [...LANES].sort(() => Math.random() - 0.5).slice(0, POOL_SIZE);
   const stages = [
-    'Open with the station name and say the first track is being cut right now.',
-    'Do NOT open with the station name. Say what this station is about, in one line, from the vibe given.',
-    `Do NOT open with the station name. Tease the first cut: ${styleTeaser(station)}. One line.`,
-    'Do NOT open with the station name. A human beat while it finishes: tell the listener to hang tight, one line, no apology.',
+    `Open with the station name and say the first track is being cut right now. Lane: ${lanes[0]}.`,
+    `Do NOT open with the station name. Say what this station is about, in one line, from the vibe given. Lane: ${lanes[1]}.`,
+    `Do NOT open with the station name. Tease the first cut: ${styleTeaser(station)}. Lane: ${lanes[2]}.`,
+    `Do NOT open with the station name. A human beat while it finishes: tell the listener to hang tight, one line, no apology. Lane: ${lanes[3]}.`,
   ];
-  return stages.map((stage, i) => ({ stage, target, fallback: fill(bank[i % bank.length] ?? bank[0], varsFor(station)) }));
+  return stages.map((stage) => ({
+    stage,
+    target,
+    fallback: fill(bank[drawFromBag(station.id, bank.length)], varsFor(station)),
+  }));
 };
 
 function liveList(stationId) {
@@ -78,6 +128,7 @@ const filesOf = (stationId) => (liveList(stationId) ?? []).map((f) => f.file);
 
 async function synthesizePool(station, renderSeconds) {
   const oldFiles = filesOf(station.id);
+  const previous = liveList(station.id) ?? [];
   const out = [];
   const arc = arcFor(station, renderSeconds);
   for (let i = 0; i < POOL_SIZE; i += 1) {
@@ -88,12 +139,30 @@ async function synthesizePool(station, renderSeconds) {
         `This is clip ${i + 1} of ${POOL_SIZE} for the gap before the first song renders live. The whole gap lasts about ${Math.round(renderSeconds || 30)} seconds, so this clip should be about ${arc[i].target} words.`,
         arc[i].stage,
         out.length ? `Vary the opening from the previous clips: ${out.map((o) => o.text.slice(0, 40)).join(' | ')}` : '',
+        previous.length
+          ? `Do not repeat any of these lines from the last pool: ${previous.map((p) => p.text).join(' / ')}`
+          : '',
         'One spoken beat, like a real DJ filling a gap. No two clips alike.',
       ].filter(Boolean).join('\n');
       try {
         text = await writeDJTalk({ brief });
       } catch (err) {
-        if (err instanceof ErebineError && (err.status === 402 || err.status === 403)) break;
+        if (err instanceof ErebineError && (err.status === 402 || err.status === 403)) {
+          // Billing/permission: one more clip won't help, but the rest of
+          // the pool should still try their fallbacks rather than vanish.
+          text = null;
+        } else {
+          // One retry with a stripped brief: the previous-pool block and
+          // lane are the flakiest part of the prompt, and a plain beat
+          // still sounds like a DJ.
+          try {
+            text = await writeDJTalk({
+              brief: `Station: ${station.name}. Vibe: ${station.blurb}\n${arc[i].stage}\nOne spoken beat, about ${arc[i].target} words.`,
+            });
+          } catch {
+            text = null;
+          }
+        }
       }
     }
     if (!text) text = arc[i].fallback;
