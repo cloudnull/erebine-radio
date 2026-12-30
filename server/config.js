@@ -39,9 +39,11 @@ const dataDir = path.resolve(ROOT, str('DATA_DIR', 'data'));
 const trackDir = path.join(dataDir, 'tracks');
 const introDir = path.join(dataDir, 'intros');
 
-// ACE-Step 1.5 accepts 10-300 whole seconds; default from the docs is 180.
-// Shorter tracks = cheaper radio (output bills 1000 tokens per second of audio).
-const durationSeconds = clamp(Math.round(num('DURATION_SECONDS', 150)), 10, 300);
+// ACE-Step 1.5 accepts 10-300 whole seconds; the model's own default is 180.
+// Shorter tracks = cheaper radio (output bills 1000 tokens per second of audio),
+// but a 150s cap visibly cuts the outro — use the model's default unless cost
+// is the binding constraint.
+const durationSeconds = clamp(Math.round(num('DURATION_SECONDS', 180)), 10, 300);
 
 export const config = {
   port: num('PORT', 8787),

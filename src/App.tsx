@@ -251,6 +251,17 @@ export default function App() {
     }
   };
 
+  /** Requeue a library track: it plays next, with no generation cost. */
+  const requeue = async (t: Track) => {
+    try {
+      const b = (await json(`/api/library/${t.id}/requeue`, { method: 'POST' })) as { track: Track };
+      if (armedRef.current && !player.isSounding()) player.play(b.track);
+      else setNotice(`"${b.track.title}" queued next — no new generation.`);
+    } catch (err) {
+      setNotice((err as Error).message);
+    }
+  };
+
   const createStation = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!concept.trim()) return;
@@ -485,6 +496,13 @@ export default function App() {
                   <span className="idx">·</span>
                   <span className="t-title">{t.title}</span>
                   <span className="t-dur">{mmss(t.duration)}</span>
+                  <button
+                    className="lib-play"
+                    title="Play next — no new generation"
+                    onClick={() => void requeue(t)}
+                  >
+                    ▶
+                  </button>
                 </li>
               ))}
               {!state?.library.length && <li className="empty">Library is empty.</li>}

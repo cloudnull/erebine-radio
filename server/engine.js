@@ -80,6 +80,24 @@ class RadioEngine {
     return { id: next.id, name: next.name, dial: next.dial, blurb: next.blurb };
   }
 
+  /**
+   * Requeue a library track: put it at the front of upcoming so it plays
+   * next. No generation cost — the audio is already cached locally (or
+   * refreshable from its signed URL). Returns the row, or null if unknown.
+   */
+  requeue(id) {
+    const track = store.get(id);
+    if (!track || track.state !== 'ready' || !track.filename) return null;
+    // Requeueing the track that is already playing is a no-op; anything else
+    // goes to the front so it plays next.
+    if (track.id !== this.nowPlaying) {
+      this.upcoming = [track.id, ...this.upcoming.filter((t) => t !== track.id)];
+    }
+    this.kick();
+    this.publish();
+    return track;
+  }
+
   /** A listener asked for one song. Jumps the queue. */
   request({ prompt, lyrics, title }) {
     const id = crypto.randomUUID();
@@ -353,6 +371,8 @@ class RadioEngine {
         tokensInput: meta.tokensInput,
         tokensOutput: meta.tokensOutput,
         state: 'ready',
+        sourceUrl: meta.sourceUrl,
+        sourceExpiresAt: meta.sourceExpiresAt,
       });
 
       // A listener request goes next; everything else queues at the back.

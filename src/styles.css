@@ -593,6 +593,20 @@ body {
   font-size: 11px;
   color: var(--dim);
 }
+.lib-play {
+  flex: none;
+  background: none;
+  border: 1px solid var(--amber-soft);
+  border-radius: 6px;
+  color: var(--amber);
+  font-size: 10px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+.lib-play:hover {
+  background: #191305;
+  border-color: var(--amber);
+}
 .tracks .empty,
 .lyrics .empty {
   color: var(--dim);

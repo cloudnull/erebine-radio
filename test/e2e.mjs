@@ -63,11 +63,25 @@ const upstream = http.createServer((req, res) => {
         failFirst = false;
         return send(503, { error: { message: 'GPUs busy', code: 'capacity_exceeded' } }, { 'Retry-After': '1' });
       }
+      if (parsed.response_format === 'url') {
+        // Signed-URL shape: JWT with an exp claim one hour out.
+        const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+        const url = `http://localhost:${PORT}/v1/music/content/${b64({ alg: 'HS256', typ: 'JWT' })}.${b64({ exp: Math.floor(Date.now() / 1000) + 3600, img: 'fake-id', typ: 'music_content' })}.sig`;
+        return send(200, {
+          created: Math.floor(Date.now() / 1000),
+          data: [{ url, duration: parsed.duration ?? 30, output_format: 'mp3', sample_rate: 48000, channels: 2, seed: 1234, revised_prompt: null }],
+          usage: { input_tokens: 40, output_tokens: (parsed.duration ?? 30) * 1000, total_tokens: 40 },
+        });
+      }
       return send(200, {
         created: Math.floor(Date.now() / 1000),
         data: [{ b64_json: FAKE_MP3.toString('base64'), duration: parsed.duration ?? 30, output_format: 'mp3', sample_rate: 48000, channels: 2, seed: 1234, revised_prompt: null }],
         usage: { input_tokens: 40, output_tokens: (parsed.duration ?? 30) * 1000, total_tokens: 40 },
       });
+    }
+    if (url.startsWith('/v1/music/content/')) {
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+      return res.end(FAKE_MP3);
     }
     if (url.endsWith('/v1/audio/speech')) {
       speeches += 1;
@@ -264,7 +278,7 @@ try {
   const req = seen.find((r) => r.prompt === 'test request style, 90 BPM');
   check('lyrics forwarded', req?.lyrics?.includes('test line here'));
   check('instrumental not sent alongside lyrics', req && !('instrumental' in req));
-  check('response_format b64_json', req?.response_format === 'b64_json');
+  check('response_format url (signed, cached locally)', req?.response_format === 'url');
   check('output_format mp3', req?.output_format === 'mp3');
   check('duration sent as integer', Number.isInteger(req?.duration));
   check('n never sent (ACE-Step requires 1)', req && !('n' in req));
@@ -283,6 +297,20 @@ try {
   await sleep(2500);
   check('no generation past the cap', generations === atCap, `${atCap} -> ${generations}`);
   check('station still has a next track at cap', capped.upcoming.length >= 1, `${capped.upcoming.length} queued`);
+
+  // 6b. Requeue a library track: plays next with no new generation.
+  const lib = (await api('/api/library')).body.data ?? [];
+  const st = await state();
+  // A library track that is neither playing nor already queued.
+  const played = lib.find((t) => t.id !== st.nowPlaying?.id && !st.upcoming.some((u) => u.id === t.id)) ?? lib[0];
+  const gensBeforeRequeue = generations;
+  const rq = await api(`/api/library/${played.id}/requeue`, { method: 'POST' });
+  check('requeue returns the track', rq.status === 200 && rq.body.track?.id === played.id, String(rq.status));
+  const afterRq = await state();
+  check('requeued track is next', afterRq.upcoming[0]?.id === played.id, afterRq.upcoming[0]?.id);
+  check('requeue costs no generation', generations === gensBeforeRequeue, `${gensBeforeRequeue} -> ${generations}`);
+  const rq404 = await api('/api/library/nope/requeue', { method: 'POST' });
+  check('requeue unknown track 404', rq404.status === 404);
 
   // 7. History and persistence.
   check('history written', (await state()).recent.length >= 1);

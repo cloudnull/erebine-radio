@@ -21,6 +21,14 @@ ensureDataDirs();
 const db = new DatabaseSync(config.dbPath);
 db.exec('PRAGMA journal_mode = WAL');
 db.exec('PRAGMA busy_timeout = 4000');
+// Migration: existing databases predate the signed-URL columns.
+for (const [name, decl] of [['source_url', 'TEXT'], ['source_expires_at', 'INTEGER']]) {
+  try {
+    db.exec(`ALTER TABLE tracks ADD COLUMN ${name} ${decl}`);
+  } catch {
+    /* column already exists */
+  }
+}
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS tracks (
@@ -43,7 +51,9 @@ db.exec(`
     tokens_output INTEGER NOT NULL DEFAULT 0,
     error         TEXT,
     state         TEXT NOT NULL DEFAULT 'ready',
-    created_at    REAL NOT NULL
+    created_at    REAL NOT NULL,
+    source_url    TEXT,
+    source_expires_at INTEGER
   );
   CREATE INDEX IF NOT EXISTS idx_tracks_station ON tracks(station, state, created_at);
 
@@ -90,8 +100,8 @@ const insertTrack = db.prepare(`
   INSERT INTO tracks (
     id, station, title, style_prompt, lyrics, lyrics_source, filename, duration,
     requested_at, seed, sample_rate, channels, output_format, intro, announce,
-    tokens_input, tokens_output, state, created_at
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    tokens_input, tokens_output, state, created_at, source_url, source_expires_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 const markTrack = db.prepare('UPDATE tracks SET state = ?, error = ? WHERE id = ?');
 const trackById = db.prepare('SELECT * FROM tracks WHERE id = ?');
@@ -139,6 +149,7 @@ export const store = {
         t.filename, t.duration, t.requestedAt ?? 0, t.seed ?? null, t.sampleRate ?? null,
         t.channels ?? null, t.outputFormat ?? 'mp3', t.intro ?? null, t.announce ? 1 : 0,
         t.tokensInput ?? 0, t.tokensOutput ?? 0, t.state ?? 'ready', Date.now() / 1000,
+        t.sourceUrl ?? null, t.sourceExpiresAt ?? null,
       ].map(bind),
     );
     return trackById.get(t.id);

@@ -85,9 +85,20 @@ second of audio):
 | `STANDBY_WHEN_IDLE` (true) | No browser heartbeating → no generating. An idle tab costs nothing. |
 | `MAX_CONCURRENT_RENDERS` (1) | Platform default is 2 renders per project; above that you get `429 capacity_exceeded`. In-flight renders count against the hourly cap, so a burst can't overshoot it. |
 
-`DURATION_SECONDS` (150) is the main cost dial: a 30-second test track costs a fifth of a
-150-second one. It's clamped to 10-300 because that's the model's range, and further
-clamped to whatever `GET /v1/models` advertises for your endpoint.
+`DURATION_SECONDS` (180) is the main cost dial: a 30-second test track costs a sixth of a
+180-second one. It's clamped to 10-300 because that's the model's range, and further
+clamped to whatever `GET /v1/models` advertises for your endpoint. The stored duration
+comes from the API's response, not the request — a 180s request returns a full 180s file,
+outro included.
+
+## The library
+
+Every generated track is cached locally under `data/tracks` the moment it lands, so the
+Library tab is a real archive, not a view into a database that has to stay in sync. Click
+▶ on any library row and it plays next — no new generation, no hourly-cap spend. If a
+cached file is ever missing, `/audio/track/:id` re-downloads it from the signed URL
+stored on the row (valid about an hour); past that, it regenerates from the stored
+prompt and seed instead of 404ing.
 
 `429`/`503 capacity_exceeded` are honoured via `Retry-After` rather than retried into a
 spiral. A failed DJ voice line never costs a track — the music plays and the UI says why
@@ -145,7 +156,7 @@ Everything is in `env.example`. Beyond the three required values, the knobs that
 
 | Variable | Default | Notes |
 |---|---|---|
-| `DURATION_SECONDS` | 150 | 10-300. Main cost dial. |
+| `DURATION_SECONDS` | 180 | 10-300. Main cost dial. |
 | `LOOKAHEAD` | 3 | Prefetch depth. Higher = fewer chances of a gap, more in-flight cost. |
 | `TRACKS_PER_HOUR` | 24 | Hourly generation cap. |
 | `SKIPS_PER_HOUR` | 3 | Listener skips per rolling hour. |

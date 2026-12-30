@@ -117,12 +117,16 @@ async function errorFrom(res) {
 /**
  * Generate one track. Returns { buffer, meta }.
  * Only `prompt` is required; n is omitted because ACE-Step 1.5 rejects n != 1.
+ *
+ * `responseFormat: 'url'` returns a signed URL (good for ~1 hour) instead of
+ * inline audio. The caller downloads it once and caches the bytes locally;
+ * the URL is kept on the row as a refresh path, not as the primary store.
  */
-export async function generateTrack({ prompt, lyrics = '', instrumental = false, duration, seed }) {
+export async function generateTrack({ prompt, lyrics = '', instrumental = false, duration, seed, responseFormat = 'url' }) {
   const body = {
     prompt: prompt.slice(0, 512),
     duration: Math.round(duration),
-    response_format: 'b64_json',
+    response_format: responseFormat,
     output_format: 'mp3',
   };
   if (instrumental || !lyrics) body.instrumental = true;
@@ -138,21 +142,36 @@ export async function generateTrack({ prompt, lyrics = '', instrumental = false,
 
   const json = await res.json();
   const item = json?.data?.[0];
+  const meta = {
+    duration: item?.duration ?? body.duration,
+    seed: item?.seed ?? null,
+    sampleRate: item?.sample_rate ?? null,
+    channels: item?.channels ?? null,
+    outputFormat: item?.output_format ?? 'mp3',
+    tokensInput: json?.usage?.input_tokens ?? 0,
+    tokensOutput: json?.usage?.output_tokens ?? 0,
+    sourceUrl: item?.url ?? null,
+    sourceExpiresAt: null,
+  };
+  if (item?.url) {
+    // The signed URL is a JWT; its exp claim tells us when it stops working.
+    try {
+      const payload = JSON.parse(Buffer.from(item.url.split('/').pop().split('.')[1], 'base64url').toString());
+      if (Number.isFinite(payload.exp)) meta.sourceExpiresAt = payload.exp;
+    } catch {
+      /* expiry unknown: treat as expired, fall back to regeneration */
+    }
+  }
+  if (responseFormat === 'url') {
+    if (!item?.url) throw new ErebineError('Music response carried no signed URL', { status: 502, code: 'output_invalid' });
+    const audio = await timedFetch(item.url, {}, config.musicTimeoutMs);
+    if (!audio.ok) throw new ErebineError(`Signed URL fetch failed: ${audio.status}`, { status: 502, code: 'source_fetch_failed' });
+    return { buffer: Buffer.from(await audio.arrayBuffer()), meta };
+  }
   if (!item?.b64_json) {
     throw new ErebineError('Music response carried no audio', { status: 502, code: 'output_invalid' });
   }
-  return {
-    buffer: Buffer.from(item.b64_json, 'base64'),
-    meta: {
-      duration: item.duration ?? body.duration,
-      seed: item.seed ?? null,
-      sampleRate: item.sample_rate ?? null,
-      channels: item.channels ?? null,
-      outputFormat: item.output_format ?? 'mp3',
-      tokensInput: json?.usage?.input_tokens ?? 0,
-      tokensOutput: json?.usage?.output_tokens ?? 0,
-    },
-  };
+  return { buffer: Buffer.from(item.b64_json, 'base64'), meta };
 }
 
 /** Spoken DJ intro. Returns raw MP3 bytes. */

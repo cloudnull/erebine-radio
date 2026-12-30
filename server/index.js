@@ -99,6 +99,13 @@ app.get('/api/endpoint', (req, res) =>
 
 app.get('/api/library', (req, res) => res.json({ data: store.library(200).map(view) }));
 
+/** Requeue a library track to play next. No generation cost. */
+app.post('/api/library/:id/requeue', (req, res) => {
+  const track = engine.requeue(String(req.params.id));
+  if (!track) return res.status(404).json({ error: { message: 'Unknown or unavailable track' } });
+  res.json({ track: view(track) });
+});
+
 // ---- player control ------------------------------------------------------
 
 app.post('/api/heartbeat', (req, res) => {
@@ -241,10 +248,42 @@ const sendAudio = (file, res) => {
   res.sendFile(file, { maxAge: '1d', immutable: false });
 };
 
-app.get('/audio/track/:id', (req, res) => {
+app.get('/audio/track/:id', async (req, res) => {
   const row = store.get(String(req.params.id));
   if (!row || !row.filename) return res.status(404).end();
-  sendAudio(path.join(config.trackDir, path.basename(row.filename)), res);
+  const file = path.join(config.trackDir, path.basename(row.filename));
+  if (fs.existsSync(file)) return sendAudio(file, res);
+  // Local cache miss: the signed URL is good for about an hour. Re-download
+  // it if it is still live; if it has expired, regenerate from the stored
+  // prompt and seed instead of 404ing a song the listener already owns.
+  if (row.source_url && row.source_expires_at && row.source_expires_at > Date.now() / 1000 + 30) {
+    try {
+      const audio = await fetch(row.source_url);
+      if (audio.ok) {
+        fs.writeFileSync(file, Buffer.from(await audio.arrayBuffer()));
+        return sendAudio(file, res);
+      }
+    } catch {
+      /* fall through to regeneration */
+    }
+  }
+  if (row.style_prompt) {
+    try {
+      const { generateTrack } = await import('./erebine.js');
+      const { buffer } = await generateTrack({
+        prompt: row.style_prompt,
+        lyrics: row.lyrics || '',
+        instrumental: !row.lyrics,
+        duration: row.duration,
+        seed: row.seed ?? undefined,
+      });
+      fs.writeFileSync(file, buffer);
+      return sendAudio(file, res);
+    } catch (err) {
+      return fail(res, err);
+    }
+  }
+  res.status(404).end();
 });
 
 // Intros are addressed by filename, so pin it to a UUID.mp3 shape before joining.
