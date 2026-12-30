@@ -18,6 +18,7 @@ import { store } from './db.js';
 import { STATIONS, stationById, registerStation, unregisterStation, nextDial, allStations, LYRIC_BANK, DJ_OPENERS, DJ_STATION_CHANGES, DJ_BRIDGES } from './stations.js';
 import { generateTrack, speak, writeLyrics, writeDJTalk, ErebineError } from './erebine.js';
 import { warmFiller } from './filler.js';
+import { buildSituation, situationBrief, rememberSpoken, styleTeaser } from './dj-context.js';
 
 const HOUR = 3600;
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
@@ -71,7 +72,7 @@ class RadioEngine {
     // talks over the gap with filler clips until this station renders.
     this.upcoming = [];
     this.announceNext = 'station';
-    warmFiller(next, this.renderEstimate);
+    warmFiller(next, this.djSituation('gap'));
     // Publish synchronously: clients must see the empty queue and the new
     // station before they decide what to play, not on the next 2s tick.
     this.publish();
@@ -130,12 +131,19 @@ class RadioEngine {
     return Math.max(15, Math.round(config.durationSeconds * 0.35));
   }
 
+  /** Live situation for DJ copy generation (see server/dj-context.js).
+   *  The station defaults to the current one; filler for another station
+   *  (e.g. a flip in flight) must describe *that* station. */
+  djSituation(phase = 'gap', station = this.stationInfo) {
+    return buildSituation(this, station, phase);
+  }
+
   heartbeat(listeners) {
     this.listeners = listeners;
     this.lastBeat = nowSec();
     // First listener warms the talking-head pool so ON AIR is instant. Warming
     // on every beat is cheap: fillerFor serves a fresh pool without synthesis.
-    if (this.listeners > 0) warmFiller(this.stationInfo, this.renderEstimate);
+    if (this.listeners > 0) warmFiller(this.stationInfo, this.djSituation('gap'));
     this.kick();
   }
 
@@ -462,25 +470,21 @@ class RadioEngine {
       prev: bridge?.title ?? '',
     });
     this.announceNext = null;
-    // Fresh intros when a chat endpoint is available: a template says the
-    // same thing every set. The template stays as the fallback — a lyric
-    // model failing must never cost a track.
+    // Fresh intros from the live situation when a chat endpoint is available:
+    // the DJ knows what just played, what is next, how deep the buffer is,
+    // and what it has already said. The template stays as the fallback — a
+    // chat failure must never cost a track.
     if (config.hasChat) {
       try {
+        const situation = this.djSituation('intro');
         const brief = [
-          `Station: ${station.name}. Vibe: ${station.blurb}`,
-          `Introduce the next song, "${job.title}". ${
-            bridge
-              ? `The previous song was "${bridge.title}" — bridge from it.`
-              : 'This is the first song of the set.'
+          situationBrief(situation, { role: 'intro' }),
+          `Introduce this song: "${job.title}" (${styleTeaser(job.prompt) || 'style not noted'}). ${
+            bridge ? `The previous song was "${bridge.title}" — bridge from it.` : 'This is the first song of the set.'
           }`,
-          this.lastIntroText
-            ? `Do not repeat this previous intro: ${this.lastIntroText}`
-            : '',
+          `Queue behind it: ${this.upcoming.length} track(s) already rendered. Buffer is ${this.upcoming.length >= config.lookahead - 1 ? 'healthy' : 'thin'}.`,
           'One or two short spoken sentences, about 15 to 25 words. Name the song. Sound like a live DJ, not an announcement reel.',
-        ]
-          .filter(Boolean)
-          .join('\n');
+        ].join('\n');
         const fresh = await writeDJTalk({ brief });
         if (fresh && fresh.length > 8) text = fresh;
       } catch {
@@ -488,6 +492,7 @@ class RadioEngine {
       }
     }
     this.lastIntroText = text;
+    rememberSpoken(station.id, text);
     try {
       const buffer = await speak(text);
       const name = `${crypto.randomUUID()}.mp3`;

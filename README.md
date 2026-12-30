@@ -102,15 +102,18 @@ click), which roll until the first track lands — then the DJ intro rolls into 
 The same clips cover station flips, where the old rotation is dropped on purpose. Every
 track gets a spoken introduction before it plays.
 
-The wait itself is staged like a DJ filling a gap, not a loading screen: a welcome, what
-the station is about, a teaser of the first cut, then a human beat — sized to the
-engine's measured render time, with a "still cutting" line cached per station for gaps
-longer than the pool. While the first track renders, the console shows a live ETA from
-the same measurement. Between songs, the next intro starts underneath the tail of the
-current track and bridges from what just played ("That was X. Staying with Night Drive —
-next, Y."), so the handoff reads as a set, not a playlist advance. **ON AIR** while
-something is already sounding is a no-op — skipping is **SKIP**'s job, with its hourly
-limit.
+The wait itself is talked through by a DJ that knows what is happening: every spoken
+line — filler, "still cutting", and track intros — is generated from a live situation
+snapshot (render elapsed vs. estimate, buffer depth, the queue behind the next track,
+what just aired, the generation budget, the hour of the day), and a durable spoken-lines
+memory keeps the voice from repeating itself across pools and restarts. Pacing adapts to
+the gap: a short render gets one or two short beats, a long one gets a longer arc, and
+the buffer state changes what the DJ promises. While the first track renders, the
+console shows a live ETA from the same measurement. Between songs, the next intro starts
+underneath the tail of the current track and bridges from what just played ("That was X.
+Staying with Night Drive — next, Y."), so the handoff reads as a set, not a playlist
+advance. **ON AIR** while something is already sounding is a no-op — skipping is **SKIP**'s
+job, with its hourly limit.
 
 ## Stations
 

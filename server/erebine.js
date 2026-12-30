@@ -74,10 +74,10 @@ async function timedFetch(url, init, timeoutMs) {
  */
 async function chatText(messages, { maxTokens = 400, temperature = 0.95, timeoutMs, attempts = 2 }) {
   // A reasoning model can spend the whole budget on hidden reasoning and
-  // return content: null. Retry at double the budget, then — for short
-  // replies that need no thinking at all — once more with reasoning off.
+  // return content: null. Retry at double, then triple, the budget. ('none'
+  // is not a supported reasoning_effort value for this model — it 400s.)
   const plan = attempts >= 3
-    ? [{ budget: maxTokens, effort: 'low' }, { budget: maxTokens * 2, effort: 'low' }, { budget: maxTokens * 2, effort: 'none' }]
+    ? [{ budget: maxTokens, effort: 'low' }, { budget: maxTokens * 2, effort: 'low' }, { budget: maxTokens * 3, effort: 'low' }]
     : [{ budget: maxTokens, effort: 'low' }, { budget: maxTokens * 2, effort: 'low' }];
   for (const { budget, effort } of plan) {
     const res = await timedFetch(
@@ -222,7 +222,13 @@ export async function writeDJTalk({ brief }) {
   // sentences, so a clip can never run into the minutes.
   const sentences = out.match(/[^.!?]+[.!?]+/g);
   const trimmed = sentences && sentences.length > 2 ? sentences.slice(0, 2).join(' ').trim() : out;
-  return trimmed.slice(0, 320);
+  const result = trimmed.slice(0, 320);
+  // A fragment (no terminator, too short) sounds broken on air; treat it as
+  // a failure so the caller's retry/fallback path runs instead.
+  if (!/[.!?…]$/.test(result) || result.split(/\s+/).length < 8) {
+    throw new ErebineError('DJ talk model returned a fragment', { status: 502 });
+  }
+  return result;
 }
 
 /**

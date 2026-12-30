@@ -435,11 +435,16 @@ export const DJ_FILLERS = {
 
 /**
  * Last resort for a gap longer than the pool: one short line, synthesized on
- * demand and cached per station, so a cold dial never goes silent.
+ * demand, so a cold dial never goes silent. Drawn from a shuffle-bag, never
+ * repeated until the bank has aired.
  */
 export const DJ_STILL_CUTTING = [
   'Still cutting. Good things take a few seconds here — the track is being made, not fetched.',
   'Hang tight — this one is being written from scratch. Nothing pre-recorded, remember.',
   'One more moment. The first track is still coming together.',
   'Still on it. The song exists in pieces right now; give it a beat.',
+  'The render is still working. Stay with me — the music is close.',
+  'It is taking a little longer than usual. The song is being made, not found.',
+  'Still cutting. A few more seconds and the first one lands.',
+  'Hang on — the track is almost assembled. Good things take a moment.',
 ];

@@ -24,6 +24,7 @@ const FAKE_MP3 = Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00'), 
 let generations = 0;
 let speeches = 0;
 const seen = [];
+const chatBriefs = [];
 let chats = 0;
 let failFirst = true;
 
@@ -76,6 +77,7 @@ const upstream = http.createServer((req, res) => {
     if (url.endsWith('/v1/chat/completions')) {
       chats += 1;
       const p = JSON.parse(body || '{}');
+      chatBriefs.push(p.messages?.[1]?.content ?? '');
       const sys = p.messages?.[0]?.content ?? '';
       const user = p.messages?.[1]?.content ?? '';
       // Station-design asks for JSON; DJ talk asks for spoken beats;
@@ -219,11 +221,12 @@ try {
   }
   const cached = await api('/api/filler?station=night-drive');
   check('filler cached on second call', JSON.stringify(cached.body) === JSON.stringify(fillerRes.body));
-  // Long-render fallback: one "still cutting" line, cached per station.
+  // Long-render fallback: a fresh "still cutting" line per call, generated
+  // from the live situation — never a permanent cache, so it never repeats.
   const still1 = await api('/api/filler/still?station=night-drive');
   check('still-cutting line served', (still1.body?.clips?.length ?? 0) === 1 && /^\/audio\/intro\//.test(still1.body.clips[0].url), still1.body?.clips?.[0]?.url);
   const still2 = await api('/api/filler/still?station=night-drive');
-  check('still-cutting line cached', JSON.stringify(still2.body) === JSON.stringify(still1.body));
+  check('still-cutting is fresh, not cached', still2.body?.clips?.[0]?.url !== still1.body?.clips?.[0]?.url);
 
   // 4. Station flip: drops the old rotation (correct — bridging would play
   // minutes of the station you left), and the filler clips for the NEW station
@@ -341,6 +344,10 @@ try {
   check('created station deletable', del.status === 200);
   check('deleted station gone from list', !(await api('/api/stations')).body.data.some((s) => s.id === created.body.station.id));
   check('station design used the chat endpoint', chats >= 1, `chats=${chats}`);
+  // DJ briefs carry the live situation: render timing, queue, and history —
+  // not a fixed stage template.
+  const djBriefs = chatBriefs.filter((b) => /radio DJ/i.test(b) || /seconds in|seconds typical|queue behind|Recently aired/i.test(b));
+  check('DJ briefs carry live situation', djBriefs.length >= 1 && /seconds|queue|recently aired|buffer/i.test(djBriefs.join(' ')), `${djBriefs.length} briefs`);
 } catch (err) {
   check('test run completed', false, err.message);
   console.log('--- radio stdout/stderr ---\n' + radioLog);

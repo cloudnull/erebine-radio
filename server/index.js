@@ -203,7 +203,7 @@ app.get('/api/filler', async (req, res) => {
   if (!config.hasSpeech || !config.dj.enabled) return res.json({ clips: [] });
   try {
     const station = stationById(String(req.query.station ?? '')) ?? engine.stationInfo;
-    const clips = await fillerFor(station, engine.renderEstimate);
+    const clips = await fillerFor(station, engine.djSituation('gap', station));
     res.json({ clips: clips.map((c) => ({ url: `/audio/intro/${c.file}`, text: c.text })) });
   } catch (err) {
     // Silence beats a broken click: the player just starts with music.
@@ -223,7 +223,7 @@ app.get('/api/filler/still', async (req, res) => {
   if (!config.hasSpeech || !config.dj.enabled) return res.json({ clips: [] });
   try {
     const station = stationById(String(req.query.station ?? '')) ?? engine.stationInfo;
-    const clips = await stillCuttingFor(station);
+    const clips = await stillCuttingFor(station, engine.djSituation('still', station));
     res.json({ clips: clips.map((c) => ({ url: `/audio/intro/${c.file}`, text: c.text })) });
   } catch {
     res.json({ clips: [] });

@@ -21,20 +21,16 @@ import { config } from './config.js';
 import { store } from './db.js';
 import { speak, writeDJTalk, ErebineError } from './erebine.js';
 import { DJ_FILLERS, DJ_STILL_CUTTING } from './stations.js';
+import { situationBrief, rememberSpoken, styleTeaser } from './dj-context.js';
 
 const WORDS_PER_SEC = 2.5;
-const POOL_SIZE = 4; // a pool is regenerated once 75% of it has aired
+const MAX_POOL = 5; // a pool is regenerated once 75% of it has aired
 
-/** First two attributes of a style prompt, as a teaser ("synthwave, 104 BPM"). */
-const styleTeaser = (station) => {
-  const first = station.styles?.[0] ?? '';
-  return first.split(',').slice(0, 2).join(', ').trim() || station.blurb;
-};
 const fill = (tpl, vars) => tpl.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '');
 const varsFor = (station) => ({
   station: station.name,
   blurb: station.blurb,
-  style: styleTeaser(station),
+  style: styleTeaser(station.styles?.[0] ?? '') || station.blurb,
 });
 
 const metaKey = (stationId) => `filler:${stationId}`;
@@ -87,24 +83,43 @@ const LANES = [
   'the listener is between two plans and nowhere in particular',
 ];
 
-/** The staged arc of a pool: welcome, vibe, teaser, human beat. */
-const arcFor = (station, renderSeconds) => {
+/**
+ * Pace a pool to the situation, not to a fixed shape. A short remaining gap
+ * gets one or two short beats; a long render gets a longer arc. When the
+ * buffer is already healthy, the DJ can talk about what's queued instead of
+ * apologising for a gap that isn't there.
+ */
+const paceFor = (situation) => {
+  // A cold first render is never really 15 seconds; floor the pace at 30s
+  // so the pool has room to breathe, and cap it at the measured estimate.
+  const remaining = Math.max(30, Math.min(90, situation.render.remainingSec ?? situation.render.estimateSec));
+  const count = Math.min(MAX_POOL, Math.max(2, Math.round(remaining / 12)));
+  const perClip = Math.min(12, Math.max(4, Math.round(remaining / Math.max(1, count))));
+  const target = Math.min(30, Math.max(12, Math.round(perClip * WORDS_PER_SEC)));
+  return { count, target, remaining };
+};
+
+/**
+ * Build the clip plan for a pool from the live situation. Each clip gets a
+ * distinct job (open, orient, look ahead, fill, close), a lane, and a word
+ * target from the pace — and a fallback drawn from the shuffle-bag.
+ */
+const arcFor = (station, situation) => {
   const bank = linesFor(station);
-  // One or two spoken sentences per clip, never an essay: a DJ beat is
-  // ~15-30 words, and the pool only needs to span the render, not fill it
-  // with monologue. The word budget is also the hard cap on a clip's length.
-  const perClip = Math.min(12, Math.max(4, Math.round((renderSeconds || 30) / POOL_SIZE)));
-  const target = Math.min(28, Math.max(10, Math.round(perClip * WORDS_PER_SEC)));
-  const lanes = [...LANES].sort(() => Math.random() - 0.5).slice(0, POOL_SIZE);
-  const stages = [
-    `Open with the station name and say the first track is being cut right now. Lane: ${lanes[0]}.`,
-    `Do NOT open with the station name. Say what this station is about, in one line, from the vibe given. Lane: ${lanes[1]}.`,
-    `Do NOT open with the station name. Tease the first cut: ${styleTeaser(station)}. Lane: ${lanes[2]}.`,
-    `Do NOT open with the station name. A human beat while it finishes: tell the listener to hang tight, one line, no apology. Lane: ${lanes[3]}.`,
+  const { count, target, remaining } = paceFor(situation);
+  const lanes = [...LANES].sort(() => Math.random() - 0.5).slice(0, count);
+  const jobs = [
+    'Open the gap: name the station and say what is happening right now, in plain words.',
+    'Orient the listener: what this station is, what just played, or what is coming — use the facts given.',
+    'Look ahead: tease the next track or the queue behind it, by title or style, without inventing anything.',
+    'Fill the middle: one human beat from the lane given, no apology, no filler clichés.',
+    'Close the gap: tell the listener the music is close, using the remaining-time fact if given.',
   ];
-  return stages.map((stage) => ({
-    stage,
+  return Array.from({ length: count }, (_, i) => ({
+    job: jobs[Math.min(i, jobs.length - 1)],
+    lane: lanes[i] ?? '',
     target,
+    remaining,
     fallback: fill(bank[drawFromBag(station.id, bank.length)], varsFor(station)),
   }));
 };
@@ -126,38 +141,30 @@ function liveList(stationId) {
 
 const filesOf = (stationId) => (liveList(stationId) ?? []).map((f) => f.file);
 
-async function synthesizePool(station, renderSeconds) {
+async function synthesizePool(station, situation) {
   const oldFiles = filesOf(station.id);
-  const previous = liveList(station.id) ?? [];
   const out = [];
-  const arc = arcFor(station, renderSeconds);
-  for (let i = 0; i < POOL_SIZE; i += 1) {
+  const arc = arcFor(station, situation);
+  for (let i = 0; i < arc.length; i += 1) {
     let text = null;
     if (config.hasChat) {
       const brief = [
-        `Station: ${station.name}. Vibe: ${station.blurb}`,
-        `This is clip ${i + 1} of ${POOL_SIZE} for the gap before the first song renders live. The whole gap lasts about ${Math.round(renderSeconds || 30)} seconds, so this clip should be about ${arc[i].target} words.`,
-        arc[i].stage,
-        out.length ? `Vary the opening from the previous clips: ${out.map((o) => o.text.slice(0, 40)).join(' | ')}` : '',
-        previous.length
-          ? `Do not repeat any of these lines from the last pool: ${previous.map((p) => p.text).join(' / ')}`
-          : '',
-        'One spoken beat, like a real DJ filling a gap. No two clips alike.',
-      ].filter(Boolean).join('\n');
+        situationBrief(situation, { lane: arc[i].lane, role: 'filler' }),
+        `Clip ${i + 1} of ${arc.length}. Job: ${arc[i].job}`,
+        `About ${arc[i].target} words, one or two sentences. Use only facts given above; invent no song titles.`,
+      ].join('\n');
       try {
         text = await writeDJTalk({ brief });
       } catch (err) {
         if (err instanceof ErebineError && (err.status === 402 || err.status === 403)) {
-          // Billing/permission: one more clip won't help, but the rest of
-          // the pool should still try their fallbacks rather than vanish.
+          // Billing/permission: fall back for this clip; the rest still try.
           text = null;
         } else {
-          // One retry with a stripped brief: the previous-pool block and
-          // lane are the flakiest part of the prompt, and a plain beat
-          // still sounds like a DJ.
+          // One retry with a stripped brief: the situation block is the
+          // flakiest part of the prompt, and a plain beat still sounds live.
           try {
             text = await writeDJTalk({
-              brief: `Station: ${station.name}. Vibe: ${station.blurb}\n${arc[i].stage}\nOne spoken beat, about ${arc[i].target} words.`,
+              brief: `Station: ${station.name}. Vibe: ${station.blurb}\n${arc[i].job}\nOne spoken beat, about ${arc[i].target} words.`,
             });
           } catch {
             text = null;
@@ -166,6 +173,7 @@ async function synthesizePool(station, renderSeconds) {
       }
     }
     if (!text) text = arc[i].fallback;
+    rememberSpoken(station.id, text);
     try {
       const buffer = await speak(text);
       const file = `${crypto.randomUUID()}.mp3`;
@@ -193,7 +201,7 @@ const inFlight = new Map();
  * is fresh; regenerates in the background when the pool is missing or mostly
  * aired, so the caller never waits on the chat endpoint.
  */
-export async function fillerFor(station, renderSeconds = 30) {
+export async function fillerFor(station, situation) {
   const live = liveList(station.id);
   const spoken = Number(store.getMeta(spokenKey(station.id), '0'));
   const stale = !live || spoken >= Math.ceil(live.length * 0.75);
@@ -202,7 +210,7 @@ export async function fillerFor(station, renderSeconds = 30) {
   // serve it instantly; without one, wait for the run — returning [] here
   // would leave a first-time TUNE IN silent while clips are being made.
   if (inFlight.has(station.id)) return live ?? (await inFlight.get(station.id));
-  const run = synthesizePool(station, renderSeconds).finally(() => inFlight.delete(station.id));
+  const run = synthesizePool(station, situation).finally(() => inFlight.delete(station.id));
   inFlight.set(station.id, run);
   return live ?? (await run);
 }
@@ -213,38 +221,40 @@ export function markFillerSpoken(stationId) {
 }
 
 /** Warm the pool without blocking. Never throws. */
-export function warmFiller(station, renderSeconds) {
+export function warmFiller(station, situation) {
   if (!config.hasSpeech || !config.dj.enabled) return;
-  fillerFor(station, renderSeconds).catch(() => {});
+  fillerFor(station, situation).catch(() => {});
 }
 
-const stillKey = (stationId) => `stillCutting:${stationId}`;
-let stillCursor = 0;
-
 /**
- * One short "still cutting" line for gaps longer than the pool, cached per
- * station. The client calls this when the pool is exhausted and the render
- * still hasn't landed; it costs one speech call per station, ever.
+ * A fresh "still cutting" line for a gap longer than the pool, generated
+ * from the live situation (elapsed vs estimate, what just aired) — never a
+ * permanent per-station cache, so the DJ never says the same thing twice.
  */
-export async function stillCuttingFor(station) {
+export async function stillCuttingFor(station, situation) {
   if (!config.hasSpeech || !config.dj.enabled) return [];
-  const cached = store.getMeta(stillKey(station.id));
-  if (cached) {
+  let text = null;
+  if (config.hasChat) {
     try {
-      const clip = JSON.parse(cached);
-      if (clip?.file && fs.existsSync(path.join(config.introDir, clip.file))) return [clip];
+      text = await writeDJTalk({
+        brief: [
+          situationBrief(situation, { role: 'still' }),
+          'About 15 to 25 words, one or two sentences. Reference the elapsed time or the queue if given; invent nothing.',
+        ].join('\n'),
+      });
     } catch {
-      /* regenerate */
+      text = null;
     }
   }
-  const text = DJ_STILL_CUTTING[stillCursor++ % DJ_STILL_CUTTING.length];
+  if (!text) {
+    text = DJ_STILL_CUTTING[drawFromBag(`${station.id}:still`, DJ_STILL_CUTTING.length)];
+  }
+  rememberSpoken(station.id, text);
   try {
     const buffer = await speak(text);
     const file = `${crypto.randomUUID()}.mp3`;
     fs.writeFileSync(path.join(config.introDir, file), buffer);
-    const clip = { file, text };
-    store.setMeta(stillKey(station.id), JSON.stringify(clip));
-    return [clip];
+    return [{ file, text }];
   } catch {
     return [];
   }
