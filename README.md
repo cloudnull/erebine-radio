@@ -1,0 +1,153 @@
+# Erebine Radio
+
+A browser radio station that generates itself as it plays. Pick a station on the dial,
+and it keeps two or three tracks already rendered ahead of you, so it never goes quiet —
+no stream, no playlist, no uploads. A DJ voice announces track changes over a short
+spoken intro.
+
+Built on the Erebine API: `POST /v1/music/generations` for the music, `POST /v1/audio/speech`
+for the DJ, and optionally a chat endpoint to write fresh lyrics per song.
+
+## What you need
+
+- **Node 22.9+** (tested on Node 26). Uses the built-in `node:sqlite`, so there is no
+  native build step.
+- **An Erebine project with a music endpoint** — an endpoint whose `task_mode` is
+  `music_generation`. Create one with `erectl endpoints create --task-mode music_generation`.
+- *(Optional)* **A second endpoint with `task_mode: speech`** for the DJ voice.
+- *(Optional)* **A third endpoint with `task_mode: generate`** for live-written lyrics.
+
+Music and speech **cannot** share one endpoint. `task_mode` holds a single value and each
+route enforces its own, so the wrong one answers `400 model_not_music_generation` or
+`400 model_not_speech`. Three capabilities means up to three slugs.
+
+## Setup
+
+```powershell
+npm install
+Copy-Item env.example .env   # then fill in the three values at the top
+npm run doctor               # preflight: checks both endpoints before you spend
+npm run dev                  # radio on :8787, UI on :5173
+```
+
+Open http://localhost:5173 and click **TUNE IN** — browsers block audio until you click
+something.
+
+For a single-port production run:
+
+```powershell
+npm run build
+npm start        # serves the UI and the API on :8787
+```
+
+`npm run doctor` prints what the radio sees, then makes one real 10-second generation and
+one speech call, and tells you which endpoint is wrong if one is. It costs a few cents.
+
+## Why a backend at all
+
+The API key is used only from `server/`. It never appears in the bundle, in a URL, or in
+any response — `npm test` asserts that. That also means you do not have to configure
+CORS on your endpoint, which browser-direct calls would require.
+
+The backend additionally holds the prefetch queue, the hourly budget, and a track library
+in SQLite, so restarting resumes a station instead of starting empty.
+
+## How it stays on air, and how it can't run up a bill
+
+The engine keeps `LOOKAHEAD` finished tracks ahead of playback. That buffer is the whole
+trick: the next track is already rendered when the current one ends, so advancing never
+waits on a GPU.
+
+Three guardrails, because every track is a paid generation (output bills 1000 tokens per
+second of audio):
+
+| Guard | What it does |
+|---|---|
+| `TRACKS_PER_HOUR` (12) | Hard cap per rolling hour. At the cap the station plays its own library out and generates nothing. |
+| `STANDBY_WHEN_IDLE` (true) | No browser heartbeating → no generating. An idle tab costs nothing. |
+| `MAX_CONCURRENT_RENDERS` (1) | Platform default is 2 renders per project; above that you get `429 capacity_exceeded`. In-flight renders count against the hourly cap, so a burst can't overshoot it. |
+
+`DURATION_SECONDS` (150) is the main cost dial: a 30-second test track costs a fifth of a
+150-second one. It's clamped to 10-300 because that's the model's range, and further
+clamped to whatever `GET /v1/models` advertises for your endpoint.
+
+`429`/`503 capacity_exceeded` are honoured via `Retry-After` rather than retried into a
+spiral. A failed DJ voice line never costs a track — the music plays and the UI says why
+the voice was skipped.
+
+## Stations
+
+Eight stations on the dial, each a *rotation* of style prompts rather than one fixed
+prompt, so a station keeps its character without repeating itself. Prompts follow the
+order the model reads best: genre, tempo as a single `104 BPM`, key, instruments, voice,
+production, mood, era — under 512 characters.
+
+Each station carries an `instrumentalBias` (Deep Focus 0.85, Basement Set 0.9, Sunroof
+0.1) and a mood-tagged bank of original lyrics. Set `EREBINE_CHAT_ENDPOINT` and lyrics get
+written fresh per song instead, falling back to the bank if the lyric model fails.
+
+Add a station by appending to `STATIONS` in `server/stations.js`.
+
+## Requesting a song
+
+The ASK box sends a style prompt (≤512 chars) that jumps the queue — it's the next thing
+you hear. The engine claims a request synchronously before rendering, so two concurrent
+renders can't pay for the same request twice.
+
+## Configuration
+
+Everything is in `env.example`. Beyond the three required values, the knobs that matter:
+
+| Variable | Default | Notes |
+|---|---|---|
+| `DURATION_SECONDS` | 150 | 10-300. Main cost dial. |
+| `LOOKAHEAD` | 3 | Prefetch depth. Higher = fewer chances of a gap, more in-flight cost. |
+| `TRACKS_PER_HOUR` | 12 | Hourly generation cap. |
+| `DJ_ENABLED` / `DJ_VOICE` / `DJ_SPEED` | true / alloy / 1.0 | Voices: alloy ash ballad cedar coral echo fable marin nova onyx sage shimmer verse. |
+| `DJ_VOICE_ONLY` | false | Announce only on station change and requests, not every track. |
+| `PORT` | 8787 | |
+
+Auto-discovery: with an API key and project id set but no slugs, `POST /api/discover`
+lists your endpoints by `task_mode` and fills in the slugs for the running process. Put
+them in `.env` to keep them.
+
+## Layout
+
+```
+server/config.js    env parsing, all limits in one place
+server/erebine.js   API client: music, speech, lyrics, capability, discovery
+server/engine.js    the prefetch loop, budget, station rotation, DJ intros
+server/db.js        node:sqlite: tracks, history, requests, meta
+server/stations.js  the dial: 8 station rotations + original lyric bank
+server/index.js     HTTP: API, audio routes with Range, SSE, static frontend
+server/doctor.js    preflight (npm run doctor)
+src/                React console: tuner, crossfade player, Web Audio VU meters
+test/e2e.mjs        40 checks against a fake upstream (npm test)
+```
+
+## Tests
+
+`npm test` runs the whole engine against a fake Erebine upstream — no key, no credit.
+It asserts the queue prefills and refills, the hourly cap binds with nothing generated
+past it, a request jumps the queue, station flips re-rotate, `Retry-After` recovers, the
+request body is exactly what ACE-Step accepts (`n` never sent, `instrumental` never sent
+alongside lyrics), Range requests serve, and the key appears in no response.
+
+```
+generations=6 speeches=2 failures=0
+```
+
+### Live verification
+
+`npm run doctor` and a full engine run have been confirmed against the real API on an
+ACE-Step 1.5 XL SFT music endpoint: a 30-second track returned 48 kHz stereo MP3 with
+30,000 output tokens (exactly the documented 1000/second), chat-written lyrics came back
+well-formed with section tags, and the DJ intro synthesized on a separate speech endpoint.
+The whole loop — generate, serve over Range, record history — works end to end.
+
+## What this does not do
+
+The music API can't, so neither can the radio: no reference audio or voice cloning, no
+extending or editing a track, no stems, no cover art, no streamed partial audio. Tracks
+arrive whole. `b64_json` audio isn't stored Erebine-side; this app keeps its own copy on
+disk, which is why the library survives restarts.

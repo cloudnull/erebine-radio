@@ -1,0 +1,274 @@
+/**
+ * End-to-end test against a fake Erebine upstream. No API key, no credit spent.
+ *
+ * The engine only keeps `lookahead` tracks ahead of playback, so the tests
+ * simulate a listener by calling /api/now-playing — exactly what the browser
+ * player does — which frees a queue slot and proves the continuous refill loop.
+ *
+ *   node test/e2e.mjs
+ */
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PORT = 8799;
+const RADIO = 8788;
+const DATA = path.join(ROOT, 'test-data');
+const CAP = 5;
+
+const FAKE_MP3 = Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00'), Buffer.alloc(2048, 7)]);
+
+let generations = 0;
+let speeches = 0;
+const seen = [];
+let failFirst = true;
+
+const upstream = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    const url = req.url;
+    const send = (code, obj, headers = {}) => {
+      res.writeHead(code, { 'Content-Type': 'application/json', ...headers });
+      res.end(JSON.stringify(obj));
+    };
+
+    if (url.endsWith('/v1/endpoints')) {
+      return send(200, {
+        object: 'list',
+        data: [
+          { id: 'e1', slug: 'music', task_mode: 'music_generation', status: 'active' },
+          { id: 'e2', slug: 'talk', task_mode: 'speech', status: 'active' },
+        ],
+      });
+    }
+    if (url.endsWith('/v1/models')) {
+      return send(200, {
+        object: 'list',
+        data: [{ id: 'ace', object: 'model', music_generation: { delivery: 'synchronous', min_duration_seconds: 10, max_duration_seconds: 300, default_duration_seconds: 180, output_formats: ['mp3', 'wav'], sample_rate: 48000, channels: 2 } }],
+      });
+    }
+    if (url.endsWith('/v1/music/generations')) {
+      const parsed = JSON.parse(body || '{}');
+      seen.push(parsed);
+      generations += 1;
+      // First call hits a busy GPU, to prove Retry-After backoff recovers.
+      if (failFirst) {
+        failFirst = false;
+        return send(503, { error: { message: 'GPUs busy', code: 'capacity_exceeded' } }, { 'Retry-After': '1' });
+      }
+      return send(200, {
+        created: Math.floor(Date.now() / 1000),
+        data: [{ b64_json: FAKE_MP3.toString('base64'), duration: parsed.duration ?? 30, output_format: 'mp3', sample_rate: 48000, channels: 2, seed: 1234, revised_prompt: null }],
+        usage: { input_tokens: 40, output_tokens: (parsed.duration ?? 30) * 1000, total_tokens: 40 },
+      });
+    }
+    if (url.endsWith('/v1/audio/speech')) {
+      speeches += 1;
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+      return res.end(Buffer.concat([Buffer.from('ID3\x03\x00\x00\x00\x00\x00\x00'), Buffer.alloc(512, 9)]));
+    }
+    send(404, { error: { message: `fake upstream: no route ${url}` } });
+  });
+});
+
+const api = async (p, init) => {
+  const res = await fetch(`http://localhost:${RADIO}${p}`, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+  });
+  return { status: res.status, body: await res.json().catch(() => null) };
+};
+const state = async () => (await api('/api/state')).body;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const waitFor = async (label, fn, ms = 30_000) => {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    const v = await fn();
+    if (v) return v;
+    await sleep(300);
+  }
+  throw new Error(`timed out waiting for ${label}`);
+};
+
+/** Simulate the listener finishing a track, which frees a queue slot. */
+const consume = async () => {
+  const s = await state();
+  const t = s.upcoming[0];
+  if (!t) return false;
+  await api('/api/now-playing', { method: 'POST', body: JSON.stringify({ id: t.id }) });
+  return true;
+};
+
+/** Windows holds a just-killed node process's lock on the db file briefly. */
+const rmQuiet = async (target) => {
+  for (let i = 0; i < 25; i += 1) {
+    try {
+      fs.rmSync(target, { recursive: true, force: true });
+      return;
+    } catch {
+      await sleep(200);
+    }
+  }
+};
+
+let failures = 0;
+const check = (label, ok, detail = '') => {
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? `  — ${detail}` : ''}`);
+  if (!ok) failures += 1;
+};
+
+fs.rmSync(DATA, { recursive: true, force: true });
+await new Promise((r) => upstream.listen(PORT, r));
+
+const radio = spawn(process.execPath, ['server/index.js'], {
+  cwd: ROOT,
+  env: {
+    ...process.env,
+    PORT: String(RADIO),
+    DATA_DIR: 'test-data',
+    EREBINE_API_BASE: `http://localhost:${PORT}`,
+    EREBINE_API_KEY: 'ere_test_test',
+    EREBINE_PROJECT_ID: 'proj_TEST',
+    EREBINE_MUSIC_ENDPOINT: 'music',
+    EREBINE_SPEECH_ENDPOINT: 'talk',
+    DURATION_SECONDS: '30',
+    LOOKAHEAD: '2',
+    TRACKS_PER_HOUR: String(CAP),
+    MAX_CONCURRENT_RENDERS: '1',
+    STANDBY_WHEN_IDLE: 'false',
+    DJ_ENABLED: 'true',
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+let radioLog = '';
+radio.stdout.on('data', (d) => (radioLog += d));
+radio.stderr.on('data', (d) => (radioLog += d));
+
+try {
+  await waitFor('server up', async () => {
+    try {
+      return (await api('/api/state')).status === 200;
+    } catch {
+      return false;
+    }
+  });
+
+  const s0 = await state();
+  check('starts on a station', s0.station?.name === 'Night Drive', s0.station?.dial);
+  check('station payload leaks no style prompts', !JSON.stringify(s0.station).includes('synthwave'));
+  check('budget cap from env', s0.budget.cap === CAP, `cap=${s0.budget.cap}`);
+
+  // 1. Prefetch fills the queue with no browser interaction.
+  const s1 = await waitFor('prefetch queue', async () => {
+    const s = await state();
+    return s.upcoming.length >= 1 ? s : null;
+  });
+  check('prefetch queue filled', s1.upcoming.length >= 1, `${s1.upcoming.length} queued`);
+  check('queue respects lookahead', s1.upcoming.length <= 2, `${s1.upcoming.length} <= lookahead 2`);
+  const t0 = s1.upcoming[0];
+  check('track exposes an audio url', /^\/audio\/track\//.test(t0?.url ?? ''));
+  check('seed comes back from the API', t0?.seed === 1234);
+  check('duration comes back from the API', t0?.duration === 30, String(t0?.duration));
+  // Intros are announced on roughly half of tracks by design, so this is
+  // asserted for the whole run at the end rather than for the first track.
+  check('intro URL shape is correct when present', t0?.introUrl === null || /^\/audio\/intro\//.test(t0.introUrl), String(t0?.introUrl));
+  check('lyrics attached (bank or instrumental)', typeof t0?.lyrics === 'string');
+
+  // 2. Audio routes serve real bytes, with Range for seeking.
+  const audio = await fetch(`http://localhost:${RADIO}${t0.url}`);
+  check('audio route serves bytes', audio.status === 200 && (await audio.arrayBuffer()).byteLength > 1000);
+  const range = await fetch(`http://localhost:${RADIO}${t0.url}`, { headers: { Range: 'bytes=0-99' } });
+  check('audio supports Range', range.status === 206, `status=${range.status}`);
+
+  // 3. The forced 503 must have backed off, not wedged or double-billed.
+  check('recovered from 503 + Retry-After', generations >= 2, `generations=${generations}`);
+
+  // 4. Station flip re-rotates to the new station.
+  await consume();
+  await consume();
+  const flip = await api('/api/station', { method: 'POST', body: JSON.stringify({ id: 'deep-focus' }) });
+  check('station flip accepted', flip.status === 200 && flip.body.station.id === 'deep-focus');
+  const s4 = await waitFor('new-station track', async () => {
+    const s = await state();
+    return s.upcoming.some((t) => t.station === 'deep-focus') ? s : null;
+  });
+  check('queue refilled from the new station', s4.upcoming.some((t) => t.station === 'deep-focus'));
+  const sentPrompt = seen[seen.length - 1]?.prompt ?? '';
+  check('new station sends its own style prompt', /ambient|micro-house|neo-classical/.test(sentPrompt), sentPrompt.slice(0, 40));
+
+  // 5. A listener request jumps the queue and round-trips correctly.
+  await api('/api/heartbeat', { method: 'POST', body: JSON.stringify({ listeners: 1 }) });
+  await consume();
+  await api('/api/request', {
+    method: 'POST',
+    body: JSON.stringify({ prompt: 'test request style, 90 BPM', lyrics: '[Verse]\ntest line here' }),
+  });
+  const s5 = await waitFor('listener request rendered', async () => {
+    const s = await state();
+    return s.upcoming.some((t) => t.stylePrompt === 'test request style, 90 BPM') ? s : null;
+  });
+  check('listener request is next in queue', s5.upcoming[0]?.stylePrompt === 'test request style, 90 BPM');
+  const req = seen.find((r) => r.prompt === 'test request style, 90 BPM');
+  check('lyrics forwarded', req?.lyrics?.includes('test line here'));
+  check('instrumental not sent alongside lyrics', req && !('instrumental' in req));
+  check('response_format b64_json', req?.response_format === 'b64_json');
+  check('output_format mp3', req?.output_format === 'mp3');
+  check('duration sent as integer', Number.isInteger(req?.duration));
+  check('n never sent (ACE-Step requires 1)', req && !('n' in req));
+
+  // 6. Drain the queue until the hourly cap binds, then prove it stops.
+  await waitFor('budget to bind', async () => {
+    const s = await state();
+    if (s.budget.used >= CAP) return s;
+    await consume();
+    return null;
+  }, 45_000);
+  const capped = await state();
+  check('hourly cap respected', capped.budget.used <= capped.budget.cap, `used=${capped.budget.used}/${capped.budget.cap}`);
+  check('status goes to library backfill', capped.status === 'backfill' || capped.budget.used < CAP, capped.status);
+  const atCap = generations;
+  await sleep(2500);
+  check('no generation past the cap', generations === atCap, `${atCap} -> ${generations}`);
+  check('station still has a next track at cap', capped.upcoming.length >= 1, `${capped.upcoming.length} queued`);
+
+  // 7. History and persistence.
+  check('history written', (await state()).recent.length >= 1);
+  check('track files on disk', fs.readdirSync(path.join(DATA, 'tracks')).length >= 1);
+  check('sqlite db created', fs.existsSync(path.join(DATA, 'radio.sqlite')));
+  check('intro files on disk', fs.readdirSync(path.join(DATA, 'intros')).length >= 1);
+
+  // 8. Input validation at the boundary.
+  check('over-long prompt rejected', (await api('/api/request', { method: 'POST', body: JSON.stringify({ prompt: 'x'.repeat(513) }) })).status === 400);
+  check('empty request rejected', (await api('/api/request', { method: 'POST', body: JSON.stringify({}) })).status === 400);
+  check('unknown station 404', (await api('/api/station', { method: 'POST', body: JSON.stringify({ id: 'nope' }) })).status === 404);
+  check('malformed JSON is 400 not 500', (await api('/api/request', { method: 'POST', body: '{bad' })).status === 400);
+  check('intro traversal blocked', (await fetch(`http://localhost:${RADIO}/audio/intro/${encodeURIComponent('../../env')}`)).status === 400);
+  check('unknown track id 404', (await fetch(`http://localhost:${RADIO}/audio/track/nope`)).status === 404);
+
+  // 9. SSE pushes state to clients.
+  const sse = await fetch(`http://localhost:${RADIO}/api/events`);
+  const reader = sse.body.getReader();
+  const chunk = await reader.read();
+  check('SSE emits state', new TextDecoder().decode(chunk.value).includes('data: '));
+  reader.cancel();
+
+  // 10. Key never leaks into any response body.
+  const all = JSON.stringify(await state()) + JSON.stringify((await api('/api/endpoint')).body);
+  check('api key absent from every response', !all.includes('ere_test_test'));
+  check('DJ voice used over the run', speeches >= 1, `speeches=${speeches}`);
+} catch (err) {
+  check('test run completed', false, err.message);
+  console.log('--- radio stdout/stderr ---\n' + radioLog);
+} finally {
+  radio.kill();
+  upstream.close();
+  await rmQuiet(DATA);
+}
+
+console.log(`\ngenerations=${generations} speeches=${speeches} failures=${failures}`);
+process.exit(failures ? 1 : 0);

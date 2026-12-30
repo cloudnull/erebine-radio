@@ -1,0 +1,226 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Track } from './types';
+
+/**
+ * Playback with a crossfade between two decks.
+ *
+ * Two Audio elements swap roles: the outgoing one ramps to 0 while the incoming
+ * track ramps up. Both are loaded before the fade, so advancing costs no network
+ * wait. Browsers block play() before a gesture, so nothing plays until arm().
+ *
+ * Two rules that keep it correct:
+ *   - Listeners are bound to BOTH decks once, at creation. `active` is a ref, so
+ *     flipping it triggers no render; an effect keyed on the track would leave
+ *     its listeners on the deck that just went silent.
+ *   - Every async continuation (a ramp tick, a delayed pause, an intro handoff)
+ *     carries a generation token and checks it, so a skip mid-crossfade cannot
+ *     let an older transition pause or mute the deck that just took over.
+ */
+const CROSSFADE_MS = 1400;
+
+type Deck = HTMLAudioElement & {
+  /** Incremented whenever this deck's plan changes; stale callbacks compare and bail. */
+  _gen?: number;
+  _ramp?: number;
+  _pauseTimer?: number;
+  _introHandler?: () => void;
+  _analyser?: AnalyserNode;
+};
+
+export function usePlayer(
+  volume: number,
+  onTrackStart?: (t: Track) => void,
+  onEnded?: () => void,
+) {
+  const [track, setTrack] = useState<Track | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+
+  const decksRef = useRef<[Deck, Deck] | null>(null);
+  if (!decksRef.current) decksRef.current = [new Audio(), new Audio()] as unknown as [Deck, Deck];
+  const decks = decksRef.current;
+
+  const active = useRef(0);
+  const armed = useRef(false);
+  const announced = useRef(new Set<string>());
+  const trackRef = useRef<Track | null>(null);
+  const volumeRef = useRef(volume);
+  const startRef = useRef(onTrackStart);
+  const endedRef = useRef(onEnded);
+  volumeRef.current = volume;
+  startRef.current = onTrackStart;
+  endedRef.current = onEnded;
+
+  // Volume applies to the live deck only. Setting both would snap a deck that is
+  // mid-ramp back to full volume and defeat the crossfade.
+  useEffect(() => {
+    decks[active.current].volume = volume;
+  }, [decks, volume]);
+
+  /** Bump a deck's generation so anything still pending on it becomes stale. */
+  const bump = (el: Deck) => {
+    el._gen = (el._gen ?? 0) + 1;
+    clearTimeout(el._ramp);
+    clearTimeout(el._pauseTimer);
+    if (el._introHandler) {
+      el.removeEventListener('ended', el._introHandler);
+      el._introHandler = undefined;
+    }
+    return el._gen;
+  };
+
+  const ramp = (el: Deck, to: number, ms: number) => {
+    const gen = el._gen ?? 0;
+    const from = el.volume;
+    const steps = 14;
+    let i = 0;
+    const tick = () => {
+      if (el._gen !== gen) return; // superseded by a newer transition
+      i += 1;
+      // Equal-power curve so the midpoint of the crossfade does not dip.
+      el.volume = Math.min(1, Math.max(0, from + (to - from) * Math.sin(((i / steps) * Math.PI) / 2)));
+      if (i < steps) el._ramp = setTimeout(tick, ms / steps) as unknown as number;
+    };
+    tick();
+  };
+
+  // Listeners bound once, to both decks, for the life of the component.
+  useEffect(() => {
+    const bound: Array<[Deck, string, () => void]> = [];
+    const on = (el: Deck, ev: string, fn: () => void) => {
+      el.addEventListener(ev, fn);
+      bound.push([el, ev, fn]);
+    };
+    decks.forEach((el, i) => {
+      el.preload = 'auto';
+      el.volume = 0;
+      on(el, 'timeupdate', () => {
+        if (active.current === i) setElapsed(el.currentTime || 0);
+      });
+      on(el, 'ended', () => {
+        // Only the live deck advancing means the track is over. A deck whose
+        // intro just ended has its own handler and is not "ended" as a track.
+        if (active.current === i && !el._introHandler) endedRef.current?.();
+      });
+      on(el, 'play', () => {
+        if (active.current === i) setPlaying(true);
+      });
+      on(el, 'pause', () => {
+        if (active.current === i) setPlaying(false);
+      });
+    });
+    return () => {
+      for (const [el, ev, fn] of bound) el.removeEventListener(ev, fn);
+      for (const el of decks) {
+        bump(el);
+        el.pause();
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * Start `next` on the idle deck, fading out the live one.
+   * `resumeIntro` continues a track already waiting behind its DJ intro.
+   */
+  const startDeck = useCallback(
+    (next: Track, resumeIntro = false) => {
+      const inDeck = decks[1 - active.current];
+      const outDeck = decks[active.current];
+
+      const promote = () => {
+        const gen = bump(inDeck);
+        inDeck.src = next.url;
+        inDeck.volume = 0;
+        active.current = 1 - active.current;
+        setElapsed(0);
+        inDeck
+          .play()
+          .then(() => {
+            if (inDeck._gen !== gen) return;
+            ramp(inDeck, volumeRef.current, CROSSFADE_MS);
+            setPlaying(true);
+          })
+          .catch(() => setPlaying(false));
+        if (!outDeck.paused) {
+          const outGen = outDeck._gen ?? 0;
+          ramp(outDeck, 0, CROSSFADE_MS);
+          outDeck._pauseTimer = setTimeout(() => {
+            // Bail if this deck was promoted by a newer transition meanwhile.
+            if (outDeck._gen !== outGen || decks[active.current] === outDeck) return;
+            outDeck.pause();
+            outDeck.volume = volumeRef.current;
+          }, CROSSFADE_MS + 80) as unknown as number;
+        }
+      };
+
+      const needsIntro =
+        !resumeIntro && Boolean(next.introUrl) && !announced.current.has(next.id);
+
+      if (needsIntro) {
+        const gen = bump(inDeck);
+        inDeck.src = next.introUrl!;
+        inDeck.volume = volumeRef.current;
+        const handler = () => {
+          if (inDeck._gen !== gen) return;
+          announced.current.add(next.id);
+          promote();
+        };
+        inDeck._introHandler = handler;
+        inDeck.addEventListener('ended', handler, { once: true });
+        inDeck.play().catch(() => {
+          if (inDeck._gen !== gen) return;
+          inDeck.removeEventListener('ended', handler);
+          inDeck._introHandler = undefined;
+          announced.current.add(next.id);
+          promote();
+        });
+      } else {
+        promote();
+      }
+    },
+    [decks],
+  );
+
+  /** Load and play a track, fading the current deck out. */
+  const play = useCallback(
+    (next: Track | null) => {
+      if (!next || next.id === trackRef.current?.id) return;
+      trackRef.current = next;
+      setTrack(next);
+      setElapsed(0);
+      startRef.current?.(next);
+      if (armed.current) startDeck(next);
+    },
+    [startDeck],
+  );
+
+  /** From a click only: browsers reject play() before a user gesture. */
+  const arm = useCallback(() => {
+    armed.current = true;
+    if (!trackRef.current) return;
+    // Never restart something already sounding.
+    if (decks.every((el) => el.paused)) startDeck(trackRef.current, true);
+  }, [decks, startDeck]);
+
+  const pause = useCallback(() => {
+    // Both decks: a pause mid-crossfade or mid-intro must silence everything.
+    for (const el of decks) el.pause();
+    setPlaying(false);
+  }, [decks]);
+
+  const resume = useCallback(() => {
+    armed.current = true;
+    const el = decks[active.current];
+    if (el.src && !el._introHandler) {
+      el.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+    } else if (trackRef.current) {
+      startDeck(trackRef.current, true);
+    }
+  }, [decks, startDeck]);
+
+  const deck = useCallback(() => decks[active.current], [decks]);
+  const allDecks = useCallback(() => decks as unknown as (HTMLAudioElement | null)[], [decks]);
+
+  return { track, playing, elapsed, play, arm, pause, resume, deck, allDecks };
+}

@@ -1,0 +1,460 @@
+/**
+ * The engine: keeps `lookahead` finished tracks ahead of the player at all times.
+ *
+ * That prefetch buffer is what makes it feel like radio instead of a request
+ * button — the next track is already rendered when the current one ends, so
+ * auto-advance never waits on a GPU.
+ *
+ * Three guardrails, because every track is a paid generation:
+ *   - a rolling per-hour cap, past which the station plays its library out
+ *   - a render concurrency limit (the platform default is 2 per project)
+ *   - standby when no browser is connected, so an idle tab costs nothing
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { config } from './config.js';
+import { store } from './db.js';
+import { STATIONS, stationById, LYRIC_BANK, DJ_OPENERS, DJ_STATION_CHANGES } from './stations.js';
+import { generateTrack, speak, writeLyrics, ErebineError } from './erebine.js';
+
+const HOUR = 3600;
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const nowSec = () => Date.now() / 1000;
+const fill = (tpl, vars) => tpl.replace(/\{(\w+)\}/g, (_, k) => vars[k] ?? '');
+
+class RadioEngine {
+  constructor() {
+    /** @type {string[]} ids of ready tracks, in play order */
+    this.upcoming = [];
+    this.rendering = 0;
+    /** Generations in flight, counted against the hourly cap before they land. */
+    this.reserved = 0;
+    this.listeners = 0;
+    this.lastBeat = 0;
+    this.station = store.getMeta('station', STATIONS[0].id);
+    this.paused = false;
+    this.nowPlaying = null;
+    this.status = 'starting';
+    this.lastError = null;
+    this.backfillWarned = false;
+    this.capacityRetryAt = 0;
+    this.timers = new Set();
+    this.subscribers = new Set();
+  }
+
+  // ---- public ----------------------------------------------------------
+
+  get stationInfo() {
+    return stationById(this.station) ?? STATIONS[0];
+  }
+
+  setStation(id) {
+    const next = stationById(id);
+    if (!next) return null;
+    if (next.id === this.station) return this.stationPublic;
+    this.station = next.id;
+    store.setMeta('station', next.id);
+    // Drop prefetched tracks from the old station so the dial actually moves.
+    this.upcoming = [];
+    this.announceNext = 'station';
+    this.kick();
+    return { id: next.id, name: next.name, dial: next.dial, blurb: next.blurb };
+  }
+
+  /** A listener asked for one song. Jumps the queue. */
+  request({ prompt, lyrics, title }) {
+    const id = crypto.randomUUID();
+    store.queueRequest({ id, prompt, lyrics, title, station: this.station });
+    this.kick();
+    return id;
+  }
+
+  setPaused(paused) {
+    this.paused = Boolean(paused);
+    this.status = this.paused ? 'paused' : this.status;
+    this.kick();
+    this.publish();
+  }
+
+  /** Called by the player when a track actually starts, so history is truthful. */
+  markPlayed(trackId) {
+    const track = store.get(trackId);
+    if (!track || track.state !== 'ready') return null;
+    this.nowPlaying = trackId;
+    store.logPlay(trackId, track.station);
+    this.upcoming = this.upcoming.filter((id) => id !== trackId);
+    this.kick();
+    this.publish();
+    return track;
+  }
+
+  skip() {
+    const next = this.upcoming.shift();
+    if (!next) return null;
+    this.nowPlaying = next;
+    const track = store.get(next);
+    if (track) store.logPlay(next, track.station);
+    this.kick();
+    this.publish();
+    return track;
+  }
+
+  heartbeat(listeners) {
+    this.listeners = listeners;
+    this.lastBeat = nowSec();
+    this.kick();
+  }
+
+  get idle() {
+    if (!config.standbyWhenIdle) return false;
+    return nowSec() - this.lastBeat > 20;
+  }
+
+  /** What the client needs about a station: label, dial, one-line blurb. */
+  get stationPublic() {
+    const s = this.stationInfo;
+    return { id: s.id, name: s.name, dial: s.dial, blurb: s.blurb };
+  }
+
+  snapshot() {
+    const hourAgo = nowSec() - HOUR;
+    const used = store.generationsSince(hourAgo);
+    return {
+      status: this.statusText,
+      station: this.stationPublic,
+      paused: this.paused,
+      idle: this.idle,
+      listeners: this.listeners,
+      nowPlaying: this.nowPlaying ? view(store.get(this.nowPlaying)) : null,
+      upcoming: this.upcoming.map((id) => view(store.get(id))).filter(Boolean),
+      library: store.library(40).map(view),
+      recent: store.played(10).map(view),
+      budget: {
+        used,
+        cap: config.tracksPerHour,
+        remaining: Math.max(0, config.tracksPerHour - used),
+        tokens: store.usageSince(hourAgo),
+        durationSeconds: config.durationSeconds,
+        lookahead: config.lookahead,
+      },
+      pendingRequests: store.pendingRequests(),
+      dj: config.hasSpeech && config.dj.enabled,
+      capability: this.capability ?? null,
+      lastError: this.lastError,
+    };
+  }
+
+  get statusText() {
+    if (this.paused) return 'paused';
+    if (!config.hasMusic) return 'unconfigured';
+    if (this.idle) return 'standby';
+    if (this.rendering > 0) return 'rendering';
+    if (this.budgetExhausted) return 'backfill';
+    return 'on-air';
+  }
+
+  get budgetExhausted() {
+    return store.generationsSince(nowSec() - HOUR) + this.reserved >= config.tracksPerHour;
+  }
+
+  subscribe(fn) {
+    this.subscribers.add(fn);
+    return () => this.subscribers.delete(fn);
+  }
+
+  publish() {
+    const snap = this.snapshot();
+    for (const fn of this.subscribers) {
+      try {
+        fn(snap);
+      } catch {
+        this.subscribers.delete(fn);
+      }
+    }
+  }
+
+  async discoverCapability() {
+    try {
+      const { musicCapability } = await import('./erebine.js');
+      const cap = await musicCapability();
+      this.capability = cap;
+      if (cap?.max_duration_seconds) {
+        config.durationSeconds = Math.min(config.durationSeconds, cap.max_duration_seconds);
+      }
+      return cap;
+    } catch (err) {
+      this.capability = null;
+      this.lastError = `Capability check: ${new ErebineError(err.message).toString()}`;
+      return null;
+    }
+  }
+
+  start() {
+    store.requeueStale();
+    // Restore yesterday's library so a restart resumes a real station.
+    const restored = store.readyForStation(this.stationInfo.id, config.lookahead);
+    for (const t of restored) if (!this.upcoming.includes(t.id)) this.upcoming.push(t.id);
+
+    this.loop = setInterval(() => this.tick(), 2000);
+    this.tick();
+  }
+
+  stop() {
+    clearInterval(this.loop);
+    for (const t of this.timers) clearTimeout(t);
+  }
+
+  /** Nudge the loop after a state change instead of waiting for the next tick. */
+  kick() {
+    if (this.kickTimer) {
+      clearTimeout(this.kickTimer);
+      this.timers.delete(this.kickTimer);
+    }
+    this.kickTimer = setTimeout(() => {
+      this.timers.delete(this.kickTimer);
+      this.tick();
+    }, 120);
+    this.timers.add(this.kickTimer);
+  }
+
+  // ---- internals -------------------------------------------------------
+
+  tick() {
+    this.publish();
+    if (!config.hasMusic || this.paused || this.idle) return;
+    if (nowSec() < this.capacityRetryAt) return;
+
+    while (this.upcoming.length + this.rendering < config.lookahead) {
+      if (this.rendering >= config.maxConcurrentRenders) break;
+      if (this.budgetExhausted) {
+        this.backfill();
+        return;
+      }
+      this.renderOne().catch((err) => this.onRenderError(err));
+    }
+  }
+
+  /** No budget left: recycle the library so the station still has a next track. */
+  backfill() {
+    const pool = [...store.readyForStation(this.stationInfo.id, 25), ...store.library(25)];
+    const unique = [...new Map(pool.map((t) => [t.id, t])).values()];
+    for (const t of unique) {
+      if (this.upcoming.length >= config.lookahead) break;
+      if (!this.upcoming.includes(t.id) && t.id !== this.nowPlaying) this.upcoming.push(t.id);
+    }
+    if (!unique.length && !this.backfillWarned) {
+      this.backfillWarned = true;
+      this.lastError =
+        'Hourly generation cap reached and the library is empty. Raise TRACKS_PER_HOUR or wait for the window to roll over.';
+    }
+  }
+
+  /**
+   * Counters increment before the first await on purpose: an async body runs
+   * synchronously up to that point, so tick()'s while loop sees the reservation
+   * immediately and cannot spawn more renders than maxConcurrentRenders allows.
+   */
+  async renderOne() {
+    this.rendering += 1;
+    this.reserved += 1;
+    const id = crypto.randomUUID();
+    let job = null;
+    try {
+      job = await this.nextJob();
+      const { buffer, meta } = await generateTrack({
+        prompt: job.prompt,
+        lyrics: job.lyrics,
+        duration: job.duration,
+      });
+      // output_format comes off the wire; keep it from steering the write path.
+      const fmt = /^[a-z0-9]{1,10}$/i.test(meta.outputFormat ?? '') ? meta.outputFormat : 'mp3';
+      const filename = `${id}.${fmt}`;
+      fs.writeFileSync(path.join(config.trackDir, filename), buffer);
+
+      let intro = null;
+      if (job.announce) intro = await this.makeIntro(job);
+
+      store.addTrack({
+        id,
+        station: job.station,
+        title: job.title,
+        stylePrompt: job.prompt,
+        lyrics: job.lyrics ?? '',
+        lyricsSource: job.lyricsSource ?? 'bank',
+        filename,
+        duration: meta.duration ?? job.duration,
+        requestedAt: job.requestedAt,
+        seed: meta.seed,
+        sampleRate: meta.sampleRate,
+        channels: meta.channels,
+        outputFormat: meta.outputFormat,
+        intro,
+        announce: job.announce,
+        tokensInput: meta.tokensInput,
+        tokensOutput: meta.tokensOutput,
+        state: 'ready',
+      });
+
+      // A listener request goes next; everything else queues at the back.
+      if (job.priority) this.upcoming.unshift(id);
+      else this.upcoming.push(id);
+
+      this.lastError = null;
+      this.backfillWarned = false;
+    } catch (err) {
+      if (job?.requestId) store.dropRequest(job.requestId);
+      throw err;
+    } finally {
+      this.rendering -= 1;
+      this.reserved -= 1;
+      this.kick();
+    }
+  }
+
+  /**
+   * What to render next: a listener request wins, otherwise the next style in
+   * the station rotation.
+   */
+  async nextJob() {
+    // Claimed synchronously, before any await, so two concurrent renders can
+    // never pick up the same listener request and pay for it twice.
+    const requested = store.claimRequest();
+    if (requested) {
+      return {
+        requestId: requested.id,
+        priority: true,
+        station: requested.station ?? this.stationInfo.id,
+        prompt: (requested.prompt || this.stationInfo.styles[0]).slice(0, 512),
+        lyrics: requested.lyrics?.slice(0, 4096) ?? '',
+        lyricsSource: requested.lyrics ? 'listener' : 'instrumental',
+        title: requested.title || 'Listener request',
+        duration: config.durationSeconds,
+        announce: true,
+        requestedAt: requested.created_at,
+      };
+    }
+
+    const station = this.stationInfo;
+    const prompt = pick(station.styles);
+    const instrumental = Math.random() < station.instrumentalBias;
+    let lyrics = '';
+    let lyricsSource = 'instrumental';
+    let title = null;
+
+    if (!instrumental) {
+      const banked = pick(LYRIC_BANK.filter((l) => l.moods.some((m) => station.moods.includes(m))))
+        ?? pick(LYRIC_BANK);
+      lyrics = banked.lyrics;
+      title = banked.title;
+      lyricsSource = 'bank';
+
+      if (config.hasChat) {
+        try {
+          lyrics = await writeLyrics({ prompt, duration: config.durationSeconds });
+          title = titleFromLyrics(lyrics, station);
+          lyricsSource = 'chat';
+        } catch {
+          /* keep the banked lyric — a lyric model failing must never stop the music */
+        }
+      }
+    } else {
+      title = `${pick(station.words)} ${pick(['Study', 'Sketch', 'Movement', 'Drift', 'Sequence', 'Interlude'])}`;
+    }
+
+    const announce = this.shouldAnnounce();
+    return {
+      station: station.id,
+      prompt,
+      lyrics,
+      lyricsSource,
+      title: title ?? pick(station.words),
+      duration: config.durationSeconds,
+      announce,
+      requestedAt: nowSec(),
+    };
+  }
+
+  shouldAnnounce() {
+    if (!config.hasSpeech || !config.dj.enabled) return false;
+    if (this.announceNext) return true;
+    if (config.dj.voiceOnly) return false;
+    return Math.random() < 0.5;
+  }
+
+  async makeIntro(job) {
+    const station = stationById(job.station) ?? this.stationInfo;
+    const template = this.announceNext === 'station' ? pick(DJ_STATION_CHANGES) : pick(DJ_OPENERS);
+    const text = fill(template, { station: station.name, title: job.title, blurb: station.blurb });
+    this.announceNext = null;
+    try {
+      const buffer = await speak(text);
+      const name = `${crypto.randomUUID()}.mp3`;
+      fs.writeFileSync(path.join(config.introDir, name), buffer);
+      return JSON.stringify({ file: name, text });
+    } catch (err) {
+      // A failed voice line must not cost a track: play the music, note why.
+      this.lastError = `DJ voice skipped: ${err.toString()}`;
+      return null;
+    }
+  }
+
+  onRenderError(err) {
+    const e = err instanceof ErebineError ? err : new ErebineError(err?.message ?? String(err));
+    this.lastError = e.toString();
+    if (e.retryAfterMs != null) {
+      this.capacityRetryAt = nowSec() + e.retryAfterMs / 1000 + 1;
+    } else if (e.retryable) {
+      this.capacityRetryAt = nowSec() + 15;
+    }
+    // A request that died should not sit in the queue forever.
+    if (e.status === 400 || e.status === 402 || e.status === 403) {
+      const stuck = store.peekRequest();
+      if (stuck) store.dropRequest(stuck.id);
+    }
+    this.publish();
+  }
+}
+
+/** First meaningful lyric line makes a decent title for chat-written words. */
+function titleFromLyrics(lyrics, station) {
+  const line = lyrics
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l && !l.startsWith('['));
+  if (!line) return pick(station.words);
+  return line.replace(/[^a-zA-Z' ]/g, '').trim().split(/\s+/).slice(0, 5).join(' ') || pick(station.words);
+}
+
+/** Row -> JSON. Blobs stay on disk; the client fetches them by path. */
+export function view(row) {
+  if (!row) return null;
+  let intro = null;
+  try {
+    intro = row.intro ? JSON.parse(row.intro) : null;
+  } catch {
+    intro = null;
+  }
+  return {
+    id: row.id,
+    station: row.station,
+    title: row.title,
+    stylePrompt: row.style_prompt,
+    lyrics: row.lyrics || '',
+    lyricsSource: row.lyrics_source,
+    duration: row.duration,
+    seed: row.seed,
+    sampleRate: row.sample_rate,
+    channels: row.channels,
+    outputFormat: row.output_format,
+    url: `/audio/track/${row.id}`,
+    introUrl: intro?.file ? `/audio/intro/${intro.file}` : null,
+    introText: intro?.text ?? null,
+    tokensIn: row.tokens_input,
+    tokensOut: row.tokens_output,
+    error: row.error,
+    createdAt: row.created_at,
+  };
+}
+
+export const engine = new RadioEngine();
