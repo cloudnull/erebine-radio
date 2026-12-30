@@ -176,6 +176,7 @@ try {
   check('starts on a station', s0.station?.name === 'Night Drive', s0.station?.dial);
   check('station payload leaks no style prompts', !JSON.stringify(s0.station).includes('synthwave'));
   check('budget cap from env', s0.budget.cap === CAP, `cap=${s0.budget.cap}`);
+  check('render ETA surfaced in state', typeof s0.renderEstimateSec === 'number' && s0.renderEstimateSec > 0 && typeof s0.renderElapsedSec === 'number', `est=${s0.renderEstimateSec}s`);
 
   // 1. Prefetch fills the queue with no browser interaction.
   const s1 = await waitFor('prefetch queue', async () => {
@@ -214,6 +215,11 @@ try {
   }
   const cached = await api('/api/filler?station=night-drive');
   check('filler cached on second call', JSON.stringify(cached.body) === JSON.stringify(fillerRes.body));
+  // Long-render fallback: one "still cutting" line, cached per station.
+  const still1 = await api('/api/filler/still?station=night-drive');
+  check('still-cutting line served', (still1.body?.clips?.length ?? 0) === 1 && /^\/audio\/intro\//.test(still1.body.clips[0].url), still1.body?.clips?.[0]?.url);
+  const still2 = await api('/api/filler/still?station=night-drive');
+  check('still-cutting line cached', JSON.stringify(still2.body) === JSON.stringify(still1.body));
 
   // 4. Station flip: drops the old rotation (correct — bridging would play
   // minutes of the station you left), and the filler clips for the NEW station
@@ -316,6 +322,15 @@ try {
   check('created station got a dial slot', /^11\d\.\d$/.test(created.body.station?.dial ?? ''), created.body.station?.dial);
   const tuned = await api('/api/station', { method: 'POST', body: JSON.stringify({ id: created.body.station.id }) });
   check('created station tunable', tuned.status === 200 && tuned.body.station.name === 'Test FM');
+  // The server switches the engine on create, so state must follow immediately
+  // — a client that trusts the response (and its id) never plays the old station.
+  const afterCreate = await state();
+  check('state switches to created station on create', afterCreate.station.id === created.body.station.id, afterCreate.station.id);
+  const stale = await waitFor('no stale-station queue after create', async () => {
+    const s = await state();
+    return s.upcoming.every((t) => t.station === created.body.station.id) ? s : null;
+  });
+  check('queue holds only the new station after create', stale.upcoming.every((t) => t.station === created.body.station.id));
   const builtInDel = await api('/api/stations/night-drive', { method: 'DELETE' });
   check('built-in station protected', builtInDel.status === 400);
   const del = await api(`/api/stations/${created.body.station.id}`, { method: 'DELETE' });

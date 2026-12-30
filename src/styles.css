@@ -351,6 +351,35 @@ body {
 
 /* ---- now playing ------------------------------------------------------ */
 
+.rendering {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border: 1px solid #3a2f14;
+  border-radius: 8px;
+  background: rgba(255, 176, 32, 0.06);
+}
+.rendering-label {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.22em;
+  color: var(--amber, #ffb020);
+}
+.rendering-eta {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink, #e8e4da);
+}
+.rendering-bar {
+  margin: 2px 0;
+}
+.rendering-note {
+  font-size: 11px;
+  color: var(--dim);
+}
+
 .now-label {
   font-family: var(--mono);
   font-size: 10px;

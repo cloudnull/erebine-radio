@@ -321,63 +321,109 @@ export const DJ_OPENERS = [
   'From {station}: {title}. Stay with us.',
   "Here's {title}, off the {station} rotation.",
   'Still with {station}. This is {title}.',
+  'Now on {station} — {title}.',
+  '{title}, coming up on {station}.',
+  'Take it away, {title}. {station} on the air.',
+  'This is {station} with {title}.',
+  'Next up on {station}: {title}.',
+  'From the {station} rotation — {title}.',
+  'Right here on {station}, {title}.',
+];
+
+/**
+ * Bridge lines for track-to-track handoffs: name what just played, then what
+ * is coming. Used when the previous track is known and on the same station.
+ */
+export const DJ_BRIDGES = [
+  'That was {prev}. Staying with {station} — next, {title}.',
+  '{prev} fades out, {title} comes in. Still {station}.',
+  'From {prev} to {title} — {station}, on the air.',
+  'That was {prev}. Up next on {station}: {title}.',
+  'We had {prev}; now {title}. {station} keeps rolling.',
+  'Out with {prev}, in with {title}. {station}.',
 ];
 
 export const DJ_STATION_CHANGES = [
   'Switching you over to {station}. {blurb}',
   '{station} now. {blurb}',
   "You're on {station}. {blurb}",
+  'New dial, new sound. Welcome to {station} — {blurb}',
+  'We are moving you to {station}. {blurb}',
+  '{station} takes over from here. {blurb}',
 ];
 
 /**
  * Talking-head filler, played the instant someone hits ON AIR so the dial is
- * never silent while the first track renders. Kept short: three clips cover
- * roughly the XL SFT render of one track, and the player cycles them.
+ * never silent while the first track renders. A staged arc, not four
+ * interchangeable lines: welcome, what this station is, a teaser of the first
+ * cut, then a human beat while the rest finishes. Placeholders are filled by
+ * filler.js: {station}, {blurb}, {style} (first two attributes of the
+ * station's first style prompt).
  */
 export const DJ_FILLERS = {
   'night-drive': [
-    "You're on Night Drive. We're cutting the first track right now.",
-    'Night Drive. Nothing here is pre-recorded, so give us a moment.',
-    'Hold on, the first track is coming to you live from the GPU.',
+    "You're on {station}. First track is being cut right now.",
+    '{station} — {blurb} Nothing here is pre-recorded.',
+    'First one up: {style}. Headlights on.',
+    'Still cutting. Give it a few seconds — the first song is almost there.',
   ],
   'solar-roots': [
-    "You're on Solar Roots. First track is being written as we speak.",
-    'Solar Roots. Give us a moment, we are cutting it fresh.',
-    'Hold tight, something warm is on the way.',
+    "You're on {station}. First track is being written as we speak.",
+    '{station} — {blurb} Warm it up with us.',
+    'Coming first: {style}.',
+    'Still cutting. Something warm is on the way.',
   ],
   'deep-focus': [
-    "You're on Deep Focus. First track is rendering now.",
-    'Deep Focus. No playlist here, so bear with us a moment.',
-    'One moment, the first piece is coming together.',
+    "You're on {station}. First track is rendering now.",
+    '{station} — {blurb} No playlist here, so bear with us a moment.',
+    'First piece: {style}.',
+    'Still cutting. The first one is coming together.',
   ],
   'basement-set': [
-    "You're on Basement Set. First track is rendering.",
-    'Basement Set. Straight from the GPU, give it a moment.',
-    'Hold on, the first one is on the way.',
+    "You're on {station}. First track is rendering.",
+    '{station} — {blurb} Straight from the GPU, give it a moment.',
+    'First cut: {style}.',
+    'Still cutting. Hold on, the first one is on the way.',
   ],
   'late-set': [
-    "You're on Late Set. First track is being cut now.",
-    'Late Set. Give us a moment, this one is fresh.',
-    'One moment, the first set is coming together.',
+    "You're on {station}. First track is being cut now.",
+    '{station} — {blurb} This one is fresh.',
+    'First set: {style}.',
+    'Still cutting. One moment, the first set is coming together.',
   ],
   sunroof: [
-    "You're on Sunroof. First track is rendering right now.",
-    'Sunroof. Nothing pre recorded here, so hang on a second.',
-    'Hold tight, something bright is on its way.',
+    "You're on {station}. First track is rendering right now.",
+    '{station} — {blurb} Nothing pre-recorded here, so hang on a second.',
+    'First one up: {style}.',
+    'Still cutting. Something bright is on its way.',
   ],
   'cold-signal': [
-    "You're on Cold Signal. First track is rendering.",
-    'Cold Signal. Give us a moment, it is being cut now.',
-    'One moment, the first transmission is coming through.',
+    "You're on {station}. First track is rendering.",
+    '{station} — {blurb} It is being cut now.',
+    'First transmission: {style}.',
+    'Still cutting. One moment, the first transmission is coming through.',
   ],
   'long-way-home': [
-    "You're on Long Way Home. First track is being cut now.",
-    'Long Way Home. Give us a moment, this one is fresh.',
-    'Hold on, the first one is on the way.',
+    "You're on {station}. First track is being cut now.",
+    '{station} — {blurb} This one is fresh.',
+    'First cut: {style}.',
+    'Still cutting. Hold on, the first one is on the way.',
   ],
   default: [
     "You're on the air. We're cutting the first track right now.",
-    'One moment, the first track is rendering.',
-    'Hang tight, something fresh is on the way.',
+    'This station is made live — no playlist, no pre-recorded songs.',
+    'First cut: {style}.',
+    'Still cutting. Hang tight, something fresh is on the way.',
   ],
 };
+
+/**
+ * Last resort for a gap longer than the pool: one short line, synthesized on
+ * demand and cached per station, so a cold dial never goes silent.
+ */
+export const DJ_STILL_CUTTING = [
+  'Still cutting. Good things take a few seconds here — the track is being made, not fetched.',
+  'Hang tight — this one is being written from scratch. Nothing pre-recorded, remember.',
+  'One more moment. The first track is still coming together.',
+  'Still on it. The song exists in pieces right now; give it a beat.',
+];

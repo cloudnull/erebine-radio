@@ -17,6 +17,9 @@ import type { Clip, Track } from './types';
  *     let an older transition pause or mute the deck that just took over.
  */
 const CROSSFADE_MS = 1400;
+/** Start the next intro this long before the outgoing track ends, so it rides
+ *  underneath instead of starting cold. */
+const INTRO_LEAD_MS = 6000;
 
 type Deck = HTMLAudioElement & {
   /** Incremented whenever this deck's plan changes; stale callbacks compare and bail. */
@@ -33,6 +36,10 @@ export function usePlayer(
   volume: number,
   onTrackStart?: (t: Track) => void,
   onEnded?: () => void,
+  /** Pool exhausted but no track yet: App fetches a "still cutting" line. */
+  onFillerExhausted?: () => Promise<Clip[]>,
+  /** The track after the current one, for under-deck intro preloading. */
+  peekNext?: () => Track | null,
 ) {
   const [track, setTrack] = useState<Track | null>(null);
   const [playing, setPlaying] = useState(false);
@@ -44,18 +51,26 @@ export function usePlayer(
 
   const active = useRef(0);
   const armed = useRef(false);
+  /** True while any deck is actually sounding; synchronous, so take-over
+   *  decisions never read a stale React state after a clear(). */
+  const sounding = useRef(false);
   const announced = useRef(new Set<string>());
-  /** Talking-head clips: spoken immediately so the dial is never silent. */
-  const filler = useRef<{ clips: Clip[]; i: number }>({ clips: [], i: 0 });
+  /** Talking-head clips: spoken immediately so the dial is never silent.
+   *  `extended` marks that the still-cutting line was already fetched. */
+  const filler = useRef<{ clips: Clip[]; i: number; extended?: boolean }>({ clips: [], i: 0 });
   const [filling, setFilling] = useState(false);
   const fillingRef = useRef(false);
   const trackRef = useRef<Track | null>(null);
   const volumeRef = useRef(volume);
   const startRef = useRef(onTrackStart);
   const endedRef = useRef(onEnded);
+  const exhaustedRef = useRef(onFillerExhausted);
+  const peekNextRef = useRef(peekNext);
   volumeRef.current = volume;
   startRef.current = onTrackStart;
   endedRef.current = onEnded;
+  exhaustedRef.current = onFillerExhausted;
+  peekNextRef.current = peekNext;
 
   // Volume applies to the live deck only. Setting both would snap a deck that is
   // mid-ramp back to full volume and defeat the crossfade.
@@ -102,6 +117,15 @@ export function usePlayer(
       el.volume = 0;
       on(el, 'timeupdate', () => {
         if (active.current === i) setElapsed(el.currentTime || 0);
+        // Inside the lead window: start the next intro underneath.
+        if (
+          active.current === i &&
+          el.duration &&
+          el.duration - el.currentTime <= INTRO_LEAD_MS / 1000 &&
+          !el._introHandler
+        ) {
+          preloadNextRef.current?.();
+        }
       });
       on(el, 'ended', () => {
         // A deck whose intro just ended has its own handler; ignore it here.
@@ -111,9 +135,11 @@ export function usePlayer(
         endedRef.current?.();
       });
       on(el, 'play', () => {
+        sounding.current = true;
         if (active.current === i) setPlaying(true);
       });
       on(el, 'pause', () => {
+        if (decks.every((d) => d.paused)) sounding.current = false;
         if (active.current === i) setPlaying(false);
       });
     });
@@ -207,6 +233,65 @@ export function usePlayer(
   );
 
   /**
+   * Pre-load the next track so its intro can start underneath the outgoing
+   * one. Only meaningful when a track is already playing and the next one
+   * has an intro; anything else falls back to the normal end-of-track
+   * advance. Guarded by the same generation token as startDeck.
+   */
+  const preloadNext = useCallback(
+    (next: Track) => {
+      if (!armed.current || !next.introUrl) return;
+      const el = decks[active.current];
+      if (el.paused || !el.duration || el.duration - el.currentTime > INTRO_LEAD_MS / 1000 + 0.5) return;
+      const inDeck = decks[1 - active.current];
+      if (inDeck._introHandler || trackRef.current?.id === next.id) return;
+      const gen = bump(inDeck);
+      inDeck._filler = false;
+      inDeck.src = next.introUrl;
+      inDeck.volume = volumeRef.current * 0.8;
+      const handler = () => {
+        if (inDeck._gen !== gen) return;
+        announced.current.add(next.id);
+        trackRef.current = next;
+        setTrack(next);
+        setElapsed(0);
+        startRef.current?.(next);
+        // The intro rode underneath; hand over to the music now.
+        inDeck.src = next.url;
+        inDeck.volume = 0;
+        active.current = 1 - active.current;
+        inDeck
+          .play()
+          .then(() => {
+            if (inDeck._gen !== gen) return;
+            ramp(inDeck, volumeRef.current, CROSSFADE_MS);
+            setPlaying(true);
+          })
+          .catch(() => setPlaying(false));
+        if (!el.paused) {
+          const outGen = el._gen ?? 0;
+          ramp(el, 0, CROSSFADE_MS);
+          el._pauseTimer = setTimeout(() => {
+            if (el._gen !== outGen || decks[active.current] === el) return;
+            el.pause();
+            el.volume = volumeRef.current;
+          }, CROSSFADE_MS + 80) as unknown as number;
+        }
+      };
+      inDeck._introHandler = handler;
+      inDeck.addEventListener('ended', handler, { once: true });
+      inDeck.play().catch(() => {
+        if (inDeck._gen !== gen) return;
+        inDeck.removeEventListener('ended', handler);
+        inDeck._introHandler = undefined;
+        announced.current.add(next.id);
+        startDeck(next, true);
+      });
+    },
+    [decks, startDeck],
+  );
+
+  /**
    * Play talking-head clips on the live deck so the dial has a voice while the
    * first track renders. Rolls through the clips and stops at the end: a track
    * arriving mid-clip takes the deck over via play(), and clips are cheap, so
@@ -219,15 +304,22 @@ export function usePlayer(
       // is legitimate — and required, or a track arriving after the clips ends
       // would hit play()'s armed gate and stay silent.
       armed.current = true;
-      filler.current = { clips, i: 0 };
+      filler.current = { clips, i: 0, extended: false };
       fillingRef.current = true;
       setFilling(true);
       const el = decks[active.current];
-      bump(el);
+      const gen = bump(el);
       el._filler = true;
       el.src = clips[0].url;
-      el.volume = volumeRef.current;
-      el.play().catch(() => {});
+      // Ramp in instead of snapping to full volume: a voice that fades up
+      // sounds like a station, not a buzzer.
+      el.volume = 0;
+      el.play()
+        .then(() => {
+          if (el._gen !== gen) return;
+          ramp(el, volumeRef.current, 600);
+        })
+        .catch(() => {});
       setPlaying(true);
     },
     [decks],
@@ -242,14 +334,46 @@ export function usePlayer(
   const stopRef = useRef(stopFiller);
   stopRef.current = stopFiller;
 
+  const preloadNextRef = useRef<() => void>(() => {});
+  preloadNextRef.current = () => {
+    const next = peekNextRef.current?.();
+    if (next) preloadNext(next);
+  };
+
   const fillerAdvanceRef = useRef<() => void>(() => {});
   fillerAdvanceRef.current = () => {
     const { clips, i } = filler.current;
     const el = decks[active.current];
     if (i + 1 >= clips.length) {
-      el._filler = false;
-      stopRef.current();
-      endedRef.current?.();
+      // Pool exhausted but the render hasn't landed: ask App for a "still
+      // cutting" line instead of falling silent. Only once per pool, so a
+      // dead endpoint cannot loop forever.
+      if (filler.current.extended) {
+        el._filler = false;
+        stopRef.current();
+        endedRef.current?.();
+        return;
+      }
+      filler.current.extended = true;
+      void exhaustedRef
+        .current?.()
+        .then((more) => {
+          if (more?.length) {
+            filler.current = { clips: more, i: 0 };
+            el.src = more[0].url;
+            el.volume = volumeRef.current;
+            el.play().catch(() => {});
+          } else {
+            el._filler = false;
+            stopRef.current();
+            endedRef.current?.();
+          }
+        })
+        .catch(() => {
+          el._filler = false;
+          stopRef.current();
+          endedRef.current?.();
+        });
       return;
     }
     filler.current.i = i + 1;
@@ -272,6 +396,29 @@ export function usePlayer(
     setPlaying(false);
   }, [decks]);
 
+  /**
+   * Cut the current sound immediately — station flip. The old station's song
+   * must not keep playing over the new station's filler.
+   */
+  const clear = useCallback(() => {
+    for (const el of decks) {
+      bump(el);
+      el.pause();
+      el.removeAttribute('src');
+      el.load();
+    }
+    trackRef.current = null;
+    setTrack(null);
+    setElapsed(0);
+    fillingRef.current = false;
+    setFilling(false);
+    sounding.current = false;
+    setPlaying(false);
+  }, [decks]);
+
+  /** Synchronous "is anything sounding?" — the take-over guard. */
+  const isSounding = useCallback(() => sounding.current, []);
+
   const resume = useCallback(() => {
     armed.current = true;
     const el = decks[active.current];
@@ -285,5 +432,5 @@ export function usePlayer(
   const deck = useCallback(() => decks[active.current], [decks]);
   const allDecks = useCallback(() => decks as unknown as (HTMLAudioElement | null)[], [decks]);
 
-  return { track, playing, elapsed, filling, play, playFiller, arm, pause, resume, deck, allDecks };
+  return { track, playing, elapsed, filling, play, playFiller, arm, pause, resume, clear, isSounding, deck, allDecks };
 }

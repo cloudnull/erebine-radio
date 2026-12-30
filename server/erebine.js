@@ -204,15 +204,19 @@ export async function writeDJTalk({ brief }) {
       {
         role: 'system',
         content:
-          'You write one-shot spoken lines for an AI music radio DJ. Plain text only: no quotes, no emoji, no markdown, no stage directions, no invented song titles or facts. Sound like a live DJ talking to one listener, never like an announcement reel.',
+          'You write one-shot spoken lines for an AI music radio DJ. Plain text only: no quotes, no emoji, no markdown, no stage directions, no invented song titles or facts. Sound like a live DJ talking to one listener, never like an announcement reel. HARD RULE: one or two short spoken sentences only, about 15 to 30 words — a beat, not a monologue. Stop after two sentences.',
       },
       { role: 'user', content: brief },
     ],
-    { maxTokens: 400, temperature: 0.95, timeoutMs: Math.min(config.speechTimeoutMs * 2, 60_000) },
+    { maxTokens: 90, temperature: 0.95, timeoutMs: Math.min(config.speechTimeoutMs * 2, 60_000) },
   );
   const out = text.replace(/^["'“]+|["'”]+$/g, '').trim();
   if (!out) throw new ErebineError('DJ talk model returned nothing', { status: 502 });
-  return out.slice(0, 1200);
+  // Defence in depth: a model that ignores the word cap gets cut at two
+  // sentences, so a clip can never run into the minutes.
+  const sentences = out.match(/[^.!?]+[.!?]+/g);
+  const trimmed = sentences && sentences.length > 2 ? sentences.slice(0, 2).join(' ').trim() : out;
+  return trimmed.slice(0, 320);
 }
 
 /**

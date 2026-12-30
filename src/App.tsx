@@ -40,6 +40,12 @@ export default function App() {
   const [tab, setTab] = useState<'queue' | 'library' | 'lyrics'>('queue');
   const [concept, setConcept] = useState('');
   const [creating, setCreating] = useState(false);
+  // Local clock so the render ETA ticks between SSE pushes.
+  const [, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
 
   const stateRef = useRef<State | null>(null);
   stateRef.current = state;
@@ -52,19 +58,38 @@ export default function App() {
 
   // When a deck runs dry, hand off to whatever is next. If nothing has rendered
   // yet, keep the dial talking rather than falling silent.
-  const player = usePlayer(volume, onTrackStart, () => {
-    const s = stateRef.current;
-    const next = s?.upcoming.find((t) => t.id !== currentId.current);
-    if (next) return playRef.current?.(next);
-    if (s?.dj && armedRef.current) void fillerRef.current?.();
-  });
+  const player = usePlayer(
+    volume,
+    onTrackStart,
+    () => {
+      const s = stateRef.current;
+      const next = s?.upcoming.find((t) => t.id !== currentId.current);
+      if (next) return playRef.current?.(next);
+      if (s?.dj && armedRef.current) void fillerRef.current?.();
+    },
+    async () => {
+      try {
+        const b = (await json('/api/filler/still?station=' + encodeURIComponent(stateRef.current?.station.id ?? ''))) as { clips: Clip[] };
+        return b.clips ?? [];
+      } catch {
+        return [];
+      }
+    },
+    () => {
+      const s = stateRef.current;
+      return s?.upcoming.find((t) => t.id !== currentId.current) ?? null;
+    },
+  );
   const playRef = useRef(player.play);
   playRef.current = player.play;
 
-  const fetchFiller = useCallback(async () => {
+  const fetchFiller = useCallback(async (stationId?: string) => {
     try {
-      const { clips } = (await json('/api/filler?station=' + encodeURIComponent(stateRef.current?.station.id ?? ''))) as { clips: Clip[] };
-      if (clips?.length) player.playFiller(clips);
+      const id = stationId ?? stateRef.current?.station.id ?? '';
+      const { clips } = (await json('/api/filler?station=' + encodeURIComponent(id))) as { clips: Clip[] };
+      // The dial may have moved while the request was in flight; only the
+      // current station's clips belong on the deck.
+      if (clips?.length && stateRef.current?.station.id === id) player.playFiller(clips);
     } catch {
       /* silence beats a stuck player */
     }
@@ -99,21 +124,32 @@ export default function App() {
    * takes tens — so the listener hears a voice at once instead of waiting on a
    * render. When a track lands, play() takes the deck over and the DJ intro
    * rolls straight into it.
+   *
+   * `stationId` pins the take-over to one station: a caller right after a flip
+   * or a create must not act on the previous SSE snapshot, which still holds
+   * the old station's queue until the engine publishes the switch.
+   *
+   * A take-over while something is already sounding is a no-op: ON AIR is not
+   * a skip. Skipping is SKIP's job, with its hourly limit.
    */
-  const takeOver = useCallback(async () => {
+  const takeOver = useCallback(async (stationId?: string) => {
     setArmed(true);
     resumeVu();
-    const next = stateRef.current?.upcoming.find((t) => t.id !== currentId.current);
+    if (player.isSounding()) return;
+    const next = stateRef.current?.upcoming.find(
+      (t) => t.id !== currentId.current && (!stationId || t.station === stationId),
+    );
     if (next) {
       player.play(next);
       return;
     }
     try {
-      const { clips } = (await json('/api/filler?station=' + encodeURIComponent(stateRef.current?.station.id ?? ''))) as { clips: Clip[] };
-      if (stateRef.current?.upcoming.length) {
-        const fresh = stateRef.current.upcoming.find((t) => t.id !== currentId.current);
-        if (fresh) return player.play(fresh);
-      }
+      const { clips } = (await json('/api/filler?station=' + encodeURIComponent(stationId ?? stateRef.current?.station.id ?? ''))) as { clips: Clip[] };
+      if (player.isSounding()) return;
+      const fresh = stateRef.current?.upcoming.find(
+        (t) => t.id !== currentId.current && (!stationId || t.station === stationId),
+      );
+      if (fresh) return player.play(fresh);
       if (clips?.length) player.playFiller(clips);
       else player.arm();
     } catch {
@@ -125,6 +161,12 @@ export default function App() {
     try {
       await json('/api/station', { method: 'POST', body: JSON.stringify({ id }) });
       setNotice(null);
+      // Already tuned in? Cut the old station's song and take over on the new
+      // one — filler talks over the gap until its first track renders.
+      if (armedRef.current) {
+        player.clear();
+        void takeOver(id);
+      }
     } catch (err) {
       setNotice((err as Error).message);
     }
@@ -157,12 +199,17 @@ export default function App() {
     if (!concept.trim()) return;
     setCreating(true);
     try {
-      await json('/api/stations', { method: 'POST', body: JSON.stringify({ concept: concept.trim() }) });
+      const created = (await json('/api/stations', {
+        method: 'POST',
+        body: JSON.stringify({ concept: concept.trim() }),
+      })) as { station: Station };
       const b = (await json('/api/stations')) as { data: Station[] };
       setStations(b.data);
       setNotice('New station on the dial — you are tuned in.');
       setConcept('');
-      takeOver();
+      // The server already switched the engine to the new station; pass its id
+      // so the take-over never plays the previous station's queue or filler.
+      takeOver(created.station.id);
     } catch (err) {
       setNotice((err as Error).message);
     } finally {
@@ -262,6 +309,21 @@ export default function App() {
         </section>
 
         <section className="panel now">
+          {status === 'rendering' && state && !player.playing && (
+            <div className="rendering">
+              <span className="rendering-label">CUTTING YOUR NEXT TRACK</span>
+              <span className="rendering-eta">
+                {state.renderElapsedSec}s in · about {Math.max(0, state.renderEstimateSec - state.renderElapsedSec)}s to go
+              </span>
+              <div className="meter-bar rendering-bar">
+                <div
+                  className="meter-fill"
+                  style={{ width: `${Math.min(100, (state.renderElapsedSec / Math.max(1, state.renderEstimateSec)) * 100)}%` }}
+                />
+              </div>
+              <span className="rendering-note">The DJ is talking while it renders. Nothing here is pre-recorded.</span>
+            </div>
+          )}
           <div className="now-label">NOW PLAYING</div>
           <h2 className="now-title">{now?.title ?? '—'}</h2>
           <div className="now-sub">
@@ -290,7 +352,10 @@ export default function App() {
             <button className="btn" onClick={skip} disabled={!armed || (state?.skipsLeft ?? 1) <= 0}>
               SKIP{state ? ` (${state.skipsLeft})` : ''}
             </button>
-            <button className={`btn btn-onair ${armed && !state?.paused ? 'lit' : ''}`} onClick={takeOver}>
+            <button
+              className={`btn btn-onair ${armed && !state?.paused ? 'lit' : ''}`}
+              onClick={() => void takeOver()}
+            >
               {armed ? 'ON AIR' : 'TUNE IN'}
             </button>
             <label className="vol">
@@ -346,7 +411,12 @@ export default function App() {
                   <span className="t-dur">{mmss(t.duration)}</span>
                 </li>
               ))}
-              {!state?.upcoming.length && <li className="empty">Nothing queued — engine is on it.</li>}
+              {!state?.upcoming.length && (
+                <li className="empty">
+                  Nothing queued yet — the engine is cutting one now
+                  {state ? ` (about ${state.renderEstimateSec}s)` : ''}.
+                </li>
+              )}
             </ul>
           )}
 

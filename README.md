@@ -96,11 +96,21 @@ the voice was skipped.
 ## No dead air
 
 A track takes tens of seconds to render; a spoken clip takes under a second. So the
-station talks instead of going quiet: clicking **ON AIR** immediately plays short
-talking-head clips (synthesized once per station, cached on disk), which roll until the
-first track lands — then the DJ intro rolls into the music. The same clips cover station
-flips, where the old rotation is dropped on purpose. Every track gets a spoken
-introduction before it plays.
+station talks instead of going quiet: clicking **TUNE IN** immediately plays short
+talking-head clips (synthesized once per station, cached on disk, warmed before the
+click), which roll until the first track lands — then the DJ intro rolls into the music.
+The same clips cover station flips, where the old rotation is dropped on purpose. Every
+track gets a spoken introduction before it plays.
+
+The wait itself is staged like a DJ filling a gap, not a loading screen: a welcome, what
+the station is about, a teaser of the first cut, then a human beat — sized to the
+engine's measured render time, with a "still cutting" line cached per station for gaps
+longer than the pool. While the first track renders, the console shows a live ETA from
+the same measurement. Between songs, the next intro starts underneath the tail of the
+current track and bridges from what just played ("That was X. Staying with Night Drive —
+next, Y."), so the handoff reads as a set, not a playlist advance. **ON AIR** while
+something is already sounding is a no-op — skipping is **SKIP**'s job, with its hourly
+limit.
 
 ## Stations
 

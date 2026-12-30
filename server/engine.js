@@ -15,7 +15,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { config } from './config.js';
 import { store } from './db.js';
-import { STATIONS, stationById, registerStation, unregisterStation, nextDial, allStations, LYRIC_BANK, DJ_OPENERS, DJ_STATION_CHANGES } from './stations.js';
+import { STATIONS, stationById, registerStation, unregisterStation, nextDial, allStations, LYRIC_BANK, DJ_OPENERS, DJ_STATION_CHANGES, DJ_BRIDGES } from './stations.js';
 import { generateTrack, speak, writeLyrics, ErebineError } from './erebine.js';
 import { warmFiller } from './filler.js';
 
@@ -40,10 +40,14 @@ class RadioEngine {
     this.lastError = null;
     this.backfillWarned = false;
     this.capacityRetryAt = 0;
+    /** Last DJ template used, so consecutive intros never repeat verbatim. */
+    this.lastTemplate = null;
     /** Skip timestamps, pruned to the rolling hour. Soft limit; resets on restart. */
     this.skips = [];
     /** EMA of measured render seconds; drives how long filler talk should run. */
     this.renderAvgSec = 0;
+    /** Wall-clock (seconds) when the current render batch started. */
+    this.renderStartedAt = 0;
     this.timers = new Set();
     this.subscribers = new Set();
   }
@@ -66,6 +70,9 @@ class RadioEngine {
     this.upcoming = [];
     this.announceNext = 'station';
     warmFiller(next, this.renderEstimate);
+    // Publish synchronously: clients must see the empty queue and the new
+    // station before they decide what to play, not on the next 2s tick.
+    this.publish();
     this.kick();
     return { id: next.id, name: next.name, dial: next.dial, blurb: next.blurb };
   }
@@ -124,7 +131,8 @@ class RadioEngine {
   heartbeat(listeners) {
     this.listeners = listeners;
     this.lastBeat = nowSec();
-    // First listener warms the talking-head pool so ON AIR is instant.
+    // First listener warms the talking-head pool so ON AIR is instant. Warming
+    // on every beat is cheap: fillerFor serves a fresh pool without synthesis.
     if (this.listeners > 0) warmFiller(this.stationInfo, this.renderEstimate);
     this.kick();
   }
@@ -168,6 +176,10 @@ class RadioEngine {
         lookahead: config.lookahead,
       },
       pendingRequests: store.pendingRequests(),
+      // Pure state surfacing for the waiting UI: how long a render takes on
+      // average, and how long this one has been running.
+      renderEstimateSec: this.renderEstimate,
+      renderElapsedSec: this.rendering > 0 ? Math.max(0, Math.round(nowSec() - this.renderStartedAt)) : 0,
       dj: config.hasSpeech && config.dj.enabled,
       skipsLeft: this.skipsLeft,
       skipsPerHour: config.skipsPerHour,
@@ -289,6 +301,7 @@ class RadioEngine {
    * immediately and cannot spawn more renders than maxConcurrentRenders allows.
    */
   async renderOne() {
+    if (this.rendering === 0) this.renderStartedAt = nowSec();
     this.rendering += 1;
     this.reserved += 1;
     const id = crypto.randomUUID();
@@ -309,7 +322,7 @@ class RadioEngine {
       fs.writeFileSync(path.join(config.trackDir, filename), buffer);
 
       let intro = null;
-      if (job.announce) intro = await this.makeIntro(job);
+      if (job.announce) intro = await this.makeIntro(job, id);
 
       store.addTrack({
         id,
@@ -333,6 +346,12 @@ class RadioEngine {
       });
 
       // A listener request goes next; everything else queues at the back.
+      // Guard: a render that started before a station flip must not land in
+      // the new station's queue — the listener just left that station.
+      if (job.station !== this.station) {
+        store.dropTrack(id);
+        return;
+      }
       if (job.priority) this.upcoming.unshift(id);
       else this.upcoming.push(id);
 
@@ -419,10 +438,27 @@ class RadioEngine {
     return true;
   }
 
-  async makeIntro(job) {
+  async makeIntro(job, trackId) {
     const station = stationById(job.station) ?? this.stationInfo;
-    const template = this.announceNext === 'station' ? pick(DJ_STATION_CHANGES) : pick(DJ_OPENERS);
-    const text = fill(template, { station: station.name, title: job.title, blurb: station.blurb });
+    // Bridge from what just played, when we know it and it is on this station.
+    const prev = this.nowPlaying && this.nowPlaying !== trackId ? store.get(this.nowPlaying) : null;
+    const bridge = prev && prev.station === job.station && prev.id !== trackId ? prev : null;
+    let pool = DJ_OPENERS;
+    if (this.announceNext === 'station') pool = DJ_STATION_CHANGES;
+    else if (bridge) pool = DJ_BRIDGES;
+    // Never repeat the same template twice in a row — a listener hears the
+    // difference even when the title changes.
+    let template = pick(pool);
+    if (pool.length > 1 && template === this.lastTemplate) {
+      template = pool[(pool.indexOf(template) + 1) % pool.length];
+    }
+    this.lastTemplate = template;
+    const text = fill(template, {
+      station: station.name,
+      title: job.title,
+      blurb: station.blurb,
+      prev: bridge?.title ?? '',
+    });
     this.announceNext = null;
     try {
       const buffer = await speak(text);

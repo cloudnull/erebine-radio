@@ -146,6 +146,23 @@ export const store = {
   get: (id) => trackById.get(id) ?? null,
   mark: (id, state, error = null) => markTrack.run(state, error, id),
 
+  /** Remove a rendered track whose station is no longer current. */
+  dropTrack(id) {
+    const row = this.get(id);
+    if (!row) return false;
+    if (row.filename) fs.rm(path.join(config.trackDir, path.basename(row.filename)), { force: true }, () => {});
+    if (row.intro) {
+      try {
+        const intro = JSON.parse(row.intro);
+        if (intro?.file) fs.rm(path.join(config.introDir, path.basename(intro.file)), { force: true }, () => {});
+      } catch {
+        /* corrupt intro row: nothing to clean up */
+      }
+    }
+    db.prepare('DELETE FROM tracks WHERE id = ?').run(id);
+    return true;
+  },
+
   /** Ready tracks for a station, newest first — the reuse pool when spending is capped. */
   readyForStation: (station, limit = 30) => readyTracks.all(station, limit),
   library: (limit = 100) => libraryTracks.all(limit),

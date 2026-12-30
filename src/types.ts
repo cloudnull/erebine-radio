@@ -46,6 +46,8 @@ export type State = {
     lookahead: number;
   };
   pendingRequests: number;
+  renderEstimateSec: number;
+  renderElapsedSec: number;
   dj: boolean;
   skipsLeft: number;
   skipsPerHour: number;

@@ -15,7 +15,7 @@ import { engine, view } from './engine.js';
 import { STATIONS, allStations, registerStation, unregisterStation, nextDial } from './stations.js';
 import { listEndpoints, musicCapability, createStation, ErebineError } from './erebine.js';
 import { stationById } from './stations.js';
-import { fillerFor, markFillerSpoken } from './filler.js';
+import { fillerFor, markFillerSpoken, stillCuttingFor } from './filler.js';
 
 ensureDataDirs();
 
@@ -216,6 +216,18 @@ app.post('/api/filler/spoken', (req, res) => {
   const id = String(req.body?.station ?? '');
   if (stationById(id)) markFillerSpoken(id);
   res.json({ ok: true });
+});
+
+/** Long-render fallback: one "still cutting" line when the pool runs dry. */
+app.get('/api/filler/still', async (req, res) => {
+  if (!config.hasSpeech || !config.dj.enabled) return res.json({ clips: [] });
+  try {
+    const station = stationById(String(req.query.station ?? '')) ?? engine.stationInfo;
+    const clips = await stillCuttingFor(station);
+    res.json({ clips: clips.map((c) => ({ url: `/audio/intro/${c.file}`, text: c.text })) });
+  } catch {
+    res.json({ clips: [] });
+  }
 });
 
 // ---- audio ---------------------------------------------------------------
