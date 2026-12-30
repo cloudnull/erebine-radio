@@ -1,5 +1,9 @@
 # Erebine Radio
 
+> **Built with the Erebine desktop client on Windows** — [download Erebine for Windows](https://erebine.ai/docs/downloads) (Erebine-Desktop.exe, Windows 10 2004+ or Windows 11, 64-bit). This application — backend, player, tests, all of it — was written inside that client, as a demo of what the Erebine API can do when a station is generated rather than broadcast.
+>
+> Something to sit with: there is no station here. No studio, no DJ, no playlist, no one at a mixing desk. Every song is rendered from a style prompt while you listen, and the voice talking over the gaps is synthesized on the fly. "Live" used to mean a person. Here it means a model that has never heard the song either — it is making it up at the same speed you are hearing it.
+
 A browser radio station that generates itself as it plays. Pick a station on the dial,
 and it keeps two or three tracks already rendered ahead of you, so it never goes quiet —
 no stream, no playlist, no uploads. A DJ voice announces track changes over a short
