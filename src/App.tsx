@@ -157,10 +157,12 @@ export default function App() {
    */
   const takeOver = useCallback(async (stationId?: string) => {
     setArmed(true);
-    resumeVu();
     // Tuning bed first: static + a soft hum, local, synchronous. Something
     // is heard instantly, before any fetch; it ducks out on real audio.
     player.startTuning();
+    // The meter context must be running before any deck starts, or the
+    // deck routes through a suspended context and plays silently.
+    await resumeVu();
     // If the dial is still silent three seconds in, the bed is the only
     // thing the listener has — keep it running rather than going quiet.
     const watchdogGen = powerGen.current;
