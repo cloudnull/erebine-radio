@@ -13,6 +13,7 @@ import { store } from './db.js';
 import { engine, view } from './engine.js';
 import { STATIONS } from './stations.js';
 import { listEndpoints, musicCapability, ErebineError } from './erebine.js';
+import { fillerFor } from './filler.js';
 
 ensureDataDirs();
 
@@ -71,8 +72,11 @@ app.post('/api/now-playing', (req, res) => {
 });
 
 app.post('/api/skip', (req, res) => {
-  const track = engine.skip();
-  res.json({ track: track ? view(track) : null });
+  const { track, reason } = engine.skip();
+  if (!track && reason === 'limit') {
+    return res.status(429).json({ error: { message: `Only ${config.skipsPerHour} skips per hour`, code: 'skip_limit' } });
+  }
+  res.json({ track: track ? view(track) : null, skipsLeft: engine.skipsLeft });
 });
 
 app.post('/api/pause', (req, res) => {
@@ -148,6 +152,21 @@ app.get('/api/capability', async (req, res) => {
     res.json({ capability: await musicCapability() });
   } catch (err) {
     fail(res, err);
+  }
+});
+
+/**
+ * Talking-head clips for a station. Called by the player on the ON AIR click so
+ * the dial starts speaking immediately, while the first track renders.
+ */
+app.get('/api/filler', async (req, res) => {
+  if (!config.hasSpeech || !config.dj.enabled) return res.json({ clips: [] });
+  try {
+    const clips = await fillerFor(String(req.query.station ?? engine.stationInfo.id));
+    res.json({ clips: clips.map((c) => ({ url: `/audio/intro/${c.file}`, text: c.text })) });
+  } catch (err) {
+    // Silence beats a broken click: the player just starts with music.
+    res.json({ clips: [] });
   }
 });
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Track } from './types';
+import type { Clip, Track } from './types';
 
 /**
  * Playback with a crossfade between two decks.
@@ -24,6 +24,8 @@ type Deck = HTMLAudioElement & {
   _ramp?: number;
   _pauseTimer?: number;
   _introHandler?: () => void;
+  /** True while this deck is playing a talking-head clip rather than a track. */
+  _filler?: boolean;
   _analyser?: AnalyserNode;
 };
 
@@ -43,6 +45,10 @@ export function usePlayer(
   const active = useRef(0);
   const armed = useRef(false);
   const announced = useRef(new Set<string>());
+  /** Talking-head clips: spoken immediately so the dial is never silent. */
+  const filler = useRef<{ clips: Clip[]; i: number }>({ clips: [], i: 0 });
+  const [filling, setFilling] = useState(false);
+  const fillingRef = useRef(false);
   const trackRef = useRef<Track | null>(null);
   const volumeRef = useRef(volume);
   const startRef = useRef(onTrackStart);
@@ -98,9 +104,11 @@ export function usePlayer(
         if (active.current === i) setElapsed(el.currentTime || 0);
       });
       on(el, 'ended', () => {
-        // Only the live deck advancing means the track is over. A deck whose
-        // intro just ended has its own handler and is not "ended" as a track.
-        if (active.current === i && !el._introHandler) endedRef.current?.();
+        // A deck whose intro just ended has its own handler; ignore it here.
+        if (active.current !== i || el._introHandler) return;
+        // Talking over a gap: roll to the next clip instead of falling silent.
+        if (el._filler) { fillerAdvanceRef.current?.(); return; }
+        endedRef.current?.();
       });
       on(el, 'play', () => {
         if (active.current === i) setPlaying(true);
@@ -130,6 +138,7 @@ export function usePlayer(
 
       const promote = () => {
         const gen = bump(inDeck);
+        inDeck._filler = false;
         inDeck.src = next.url;
         inDeck.volume = 0;
         active.current = 1 - active.current;
@@ -189,11 +198,61 @@ export function usePlayer(
       trackRef.current = next;
       setTrack(next);
       setElapsed(0);
+      // A real track supersedes any talking-head clip.
+      if (fillingRef.current) stopRef.current();
       startRef.current?.(next);
       if (armed.current) startDeck(next);
     },
     [startDeck],
   );
+
+  /**
+   * Play talking-head clips on the live deck so the dial has a voice while the
+   * first track renders. Rolls through the clips and stops at the end: a track
+   * arriving mid-clip takes the deck over via play(), and clips are cheap, so
+   * looping them would just be noise.
+   */
+  const playFiller = useCallback(
+    (clips: Clip[]) => {
+      if (!clips.length) return;
+      filler.current = { clips, i: 0 };
+      fillingRef.current = true;
+      setFilling(true);
+      const el = decks[active.current];
+      bump(el);
+      el._filler = true;
+      el.src = clips[0].url;
+      el.volume = volumeRef.current;
+      el.play().catch(() => {});
+      setPlaying(true);
+    },
+    [decks],
+  );
+
+  const stopFiller = useCallback(() => {
+    filler.current.i = 0;
+    fillingRef.current = false;
+    setFilling(false);
+  }, []);
+
+  const stopRef = useRef(stopFiller);
+  stopRef.current = stopFiller;
+
+  const fillerAdvanceRef = useRef<() => void>(() => {});
+  fillerAdvanceRef.current = () => {
+    const { clips, i } = filler.current;
+    const el = decks[active.current];
+    if (i + 1 >= clips.length) {
+      el._filler = false;
+      stopRef.current();
+      endedRef.current?.();
+      return;
+    }
+    filler.current.i = i + 1;
+    el.src = clips[i + 1].url;
+    el.volume = volumeRef.current;
+    el.play().catch(() => {});
+  };
 
   /** From a click only: browsers reject play() before a user gesture. */
   const arm = useCallback(() => {
@@ -222,5 +281,5 @@ export function usePlayer(
   const deck = useCallback(() => decks[active.current], [decks]);
   const allDecks = useCallback(() => decks as unknown as (HTMLAudioElement | null)[], [decks]);
 
-  return { track, playing, elapsed, play, arm, pause, resume, deck, allDecks };
+  return { track, playing, elapsed, filling, play, playFiller, arm, pause, resume, deck, allDecks };
 }

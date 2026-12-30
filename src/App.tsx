@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Endpoint, State, Station, Track } from './types';
+import type { Clip, Endpoint, State, Station, Track } from './types';
 import { usePlayer } from './usePlayer';
 import { useVu } from './useVu';
 
@@ -50,15 +50,29 @@ export default function App() {
     json('/api/now-playing', { method: 'POST', body: JSON.stringify({ id: track.id }) }).catch(() => {});
   }, []);
 
-  // When a deck runs dry, hand off to whatever is next — this is what makes the
-  // station continuous rather than a playlist with a stop button.
+  // When a deck runs dry, hand off to whatever is next. If nothing has rendered
+  // yet, keep the dial talking rather than falling silent.
   const player = usePlayer(volume, onTrackStart, () => {
     const s = stateRef.current;
     const next = s?.upcoming.find((t) => t.id !== currentId.current);
-    if (next) playRef.current?.(next);
+    if (next) return playRef.current?.(next);
+    if (s?.dj && armedRef.current) void fillerRef.current?.();
   });
   const playRef = useRef(player.play);
   playRef.current = player.play;
+
+  const fetchFiller = useCallback(async () => {
+    try {
+      const { clips } = (await json('/api/filler?station=' + encodeURIComponent(stateRef.current?.station.id ?? ''))) as { clips: Clip[] };
+      if (clips?.length) player.playFiller(clips);
+    } catch {
+      /* silence beats a stuck player */
+    }
+  }, [player]);
+  const fillerRef = useRef(fetchFiller);
+  fillerRef.current = fetchFiller;
+  const armedRef = useRef(false);
+  armedRef.current = armed;
 
   const [levels, resumeVu] = useVu(player.allDecks);
 
@@ -80,14 +94,31 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
-  const takeOver = useCallback(() => {
+  /**
+   * ON AIR. The dial speaks immediately — a clip takes under a second, a track
+   * takes tens — so the listener hears a voice at once instead of waiting on a
+   * render. When a track lands, play() takes the deck over and the DJ intro
+   * rolls straight into it.
+   */
+  const takeOver = useCallback(async () => {
     setArmed(true);
     resumeVu();
-    if (!player.track) {
-      const first = stateRef.current?.upcoming[0];
-      if (first) player.play(first);
+    const next = stateRef.current?.upcoming.find((t) => t.id !== currentId.current);
+    if (next) {
+      player.play(next);
+      return;
     }
-    player.arm();
+    try {
+      const { clips } = (await json('/api/filler?station=' + encodeURIComponent(stateRef.current?.station.id ?? ''))) as { clips: Clip[] };
+      if (stateRef.current?.upcoming.length) {
+        const fresh = stateRef.current.upcoming.find((t) => t.id !== currentId.current);
+        if (fresh) return player.play(fresh);
+      }
+      if (clips?.length) player.playFiller(clips);
+      else player.arm();
+    } catch {
+      player.arm();
+    }
   }, [player, resumeVu]);
 
   const flip = async (id: string) => {
@@ -227,8 +258,8 @@ export default function App() {
             <button className="btn" onClick={togglePause} disabled={!armed}>
               {state?.paused ? 'RESUME' : 'PAUSE'}
             </button>
-            <button className="btn" onClick={skip} disabled={!armed}>
-              SKIP
+            <button className="btn" onClick={skip} disabled={!armed || (state?.skipsLeft ?? 1) <= 0}>
+              SKIP{state ? ` (${state.skipsLeft})` : ''}
             </button>
             <button className={`btn btn-onair ${armed && !state?.paused ? 'lit' : ''}`} onClick={takeOver}>
               {armed ? 'ON AIR' : 'TUNE IN'}

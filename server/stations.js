@@ -303,3 +303,56 @@ export const DJ_STATION_CHANGES = [
   '{station} now. {blurb}',
   "You're on {station}. {blurb}",
 ];
+
+/**
+ * Talking-head filler, played the instant someone hits ON AIR so the dial is
+ * never silent while the first track renders. Kept short: three clips cover
+ * roughly the XL SFT render of one track, and the player cycles them.
+ */
+export const DJ_FILLERS = {
+  'night-drive': [
+    "You're on Night Drive. We're cutting the first track right now.",
+    'Night Drive. Nothing here is pre-recorded, so give us a moment.',
+    'Hold on, the first track is coming to you live from the GPU.',
+  ],
+  'solar-roots': [
+    "You're on Solar Roots. First track is being written as we speak.",
+    'Solar Roots. Give us a moment, we are cutting it fresh.',
+    'Hold tight, something warm is on the way.',
+  ],
+  'deep-focus': [
+    "You're on Deep Focus. First track is rendering now.",
+    'Deep Focus. No playlist here, so bear with us a moment.',
+    'One moment, the first piece is coming together.',
+  ],
+  'basement-set': [
+    "You're on Basement Set. First track is rendering.",
+    'Basement Set. Straight from the GPU, give it a moment.',
+    'Hold on, the first one is on the way.',
+  ],
+  'late-set': [
+    "You're on Late Set. First track is being cut now.",
+    'Late Set. Give us a moment, this one is fresh.',
+    'One moment, the first set is coming together.',
+  ],
+  sunroof: [
+    "You're on Sunroof. First track is rendering right now.",
+    'Sunroof. Nothing pre recorded here, so hang on a second.',
+    'Hold tight, something bright is on its way.',
+  ],
+  'cold-signal': [
+    "You're on Cold Signal. First track is rendering.",
+    'Cold Signal. Give us a moment, it is being cut now.',
+    'One moment, the first transmission is coming through.',
+  ],
+  'long-way-home': [
+    "You're on Long Way Home. First track is being cut now.",
+    'Long Way Home. Give us a moment, this one is fresh.',
+    'Hold on, the first one is on the way.',
+  ],
+  default: [
+    "You're on the air. We're cutting the first track right now.",
+    'One moment, the first track is rendering.',
+    'Hang tight, something fresh is on the way.',
+  ],
+};

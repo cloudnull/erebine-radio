@@ -17,6 +17,7 @@ import { config } from './config.js';
 import { store } from './db.js';
 import { STATIONS, stationById, LYRIC_BANK, DJ_OPENERS, DJ_STATION_CHANGES } from './stations.js';
 import { generateTrack, speak, writeLyrics, ErebineError } from './erebine.js';
+import { warmFiller } from './filler.js';
 
 const HOUR = 3600;
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
@@ -39,6 +40,8 @@ class RadioEngine {
     this.lastError = null;
     this.backfillWarned = false;
     this.capacityRetryAt = 0;
+    /** Skip timestamps, pruned to the rolling hour. Soft limit; resets on restart. */
+    this.skips = [];
     this.timers = new Set();
     this.subscribers = new Set();
   }
@@ -55,9 +58,12 @@ class RadioEngine {
     if (next.id === this.station) return this.stationPublic;
     this.station = next.id;
     store.setMeta('station', next.id);
-    // Drop prefetched tracks from the old station so the dial actually moves.
+    // Clear the old rotation: bridging with it would play minutes of the
+    // station the listener just left. No dead air either way — the player
+    // talks over the gap with filler clips until this station renders.
     this.upcoming = [];
     this.announceNext = 'station';
+    warmFiller(next.id);
     this.kick();
     return { id: next.id, name: next.name, dial: next.dial, blurb: next.blurb };
   }
@@ -89,9 +95,12 @@ class RadioEngine {
     return track;
   }
 
+  /** @returns {{track: object|null, reason?: string}} */
   skip() {
+    if (this.skipsLeft <= 0) return { track: null, reason: 'limit' };
     const next = this.upcoming.shift();
-    if (!next) return null;
+    if (!next) return { track: null, reason: 'empty' };
+    this.skips.push(nowSec());
     this.nowPlaying = next;
     const track = store.get(next);
     if (track) store.logPlay(next, track.station);
@@ -103,7 +112,15 @@ class RadioEngine {
   heartbeat(listeners) {
     this.listeners = listeners;
     this.lastBeat = nowSec();
+    // First listener warms the talking-head clips so ON AIR is instant.
+    if (this.listeners > 0) warmFiller(this.stationInfo.id);
     this.kick();
+  }
+
+  get skipsLeft() {
+    const cutoff = nowSec() - HOUR;
+    this.skips = this.skips.filter((t) => t > cutoff);
+    return Math.max(0, config.skipsPerHour - this.skips.length);
   }
 
   get idle() {
@@ -140,6 +157,8 @@ class RadioEngine {
       },
       pendingRequests: store.pendingRequests(),
       dj: config.hasSpeech && config.dj.enabled,
+      skipsLeft: this.skipsLeft,
+      skipsPerHour: config.skipsPerHour,
       capability: this.capability ?? null,
       lastError: this.lastError,
     };
@@ -377,9 +396,10 @@ class RadioEngine {
 
   shouldAnnounce() {
     if (!config.hasSpeech || !config.dj.enabled) return false;
-    if (this.announceNext) return true;
-    if (config.dj.voiceOnly) return false;
-    return Math.random() < 0.5;
+    // Every track gets introduced: the DJ talk is what makes the station feel
+    // live, and it costs under a second of speech against a multi-second render.
+    if (config.dj.voiceOnly) return Boolean(this.announceNext);
+    return true;
   }
 
   async makeIntro(job) {

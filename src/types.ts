@@ -46,10 +46,14 @@ export type State = {
   };
   pendingRequests: number;
   dj: boolean;
+  skipsLeft: number;
+  skipsPerHour: number;
   hasChat?: boolean;
   capability: Record<string, unknown> | null;
   lastError: string | null;
 };
+
+export type Clip = { url: string; text: string };
 
 export type Endpoint = {
   configured: boolean;

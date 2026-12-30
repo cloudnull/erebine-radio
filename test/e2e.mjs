@@ -139,6 +139,7 @@ const radio = spawn(process.execPath, ['server/index.js'], {
     DURATION_SECONDS: '30',
     LOOKAHEAD: '2',
     TRACKS_PER_HOUR: String(CAP),
+    SKIPS_PER_HOUR: '3',
     MAX_CONCURRENT_RENDERS: '1',
     STANDBY_WHEN_IDLE: 'false',
     DJ_ENABLED: 'true',
@@ -188,11 +189,32 @@ try {
   // 3. The forced 503 must have backed off, not wedged or double-billed.
   check('recovered from 503 + Retry-After', generations >= 2, `generations=${generations}`);
 
-  // 4. Station flip re-rotates to the new station.
-  await consume();
-  await consume();
+  // 3b. Talking-head filler: clips exist so ON AIR is instant.
+  const fillerRes = await api('/api/filler?station=night-drive');
+  const clips = fillerRes.body?.clips ?? [];
+  check('filler returns clips', clips.length >= 1, `${clips.length} clips`);
+  check('filler clip URL shape', /^\/audio\/intro\//.test(clips[0]?.url ?? ''), clips[0]?.url);
+  check('filler clip text present', typeof clips[0]?.text === 'string' && clips[0].text.length > 10);
+  if (clips[0]?.url) {
+    const cr = await fetch(`http://localhost:${RADIO}${clips[0].url}`);
+    check('filler clip serves bytes', cr.status === 200 && (await cr.arrayBuffer()).byteLength > 100);
+  }
+  const cached = await api('/api/filler?station=night-drive');
+  check('filler cached on second call', JSON.stringify(cached.body) === JSON.stringify(fillerRes.body));
+
+  // 4. Station flip: drops the old rotation (correct — bridging would play
+  // minutes of the station you left), and the filler clips for the NEW station
+  // are ready so the dial talks over the gap until it renders. Then new-station
+  // tracks appear.
   const flip = await api('/api/station', { method: 'POST', body: JSON.stringify({ id: 'deep-focus' }) });
   check('station flip accepted', flip.status === 200 && flip.body.station.id === 'deep-focus');
+  const newFiller = await api('/api/filler?station=deep-focus');
+  check('new-station filler ready for the gap', (newFiller.body?.clips?.length ?? 0) >= 1, `${newFiller.body?.clips?.length} clips`);
+  const s4 = await waitFor('new-station track', async () => {
+    const s = await state();
+    return s.upcoming.some((t) => t.station === 'deep-focus') ? s : null;
+  });
+  check('queue refilled from the new station', s4.upcoming.some((t) => t.station === 'deep-focus'));
   const s4 = await waitFor('new-station track', async () => {
     const s = await state();
     return s.upcoming.some((t) => t.station === 'deep-focus') ? s : null;
@@ -249,6 +271,17 @@ try {
   check('malformed JSON is 400 not 500', (await api('/api/request', { method: 'POST', body: '{bad' })).status === 400);
   check('intro traversal blocked', (await fetch(`http://localhost:${RADIO}/audio/intro/${encodeURIComponent('../../env')}`)).status === 400);
   check('unknown track id 404', (await fetch(`http://localhost:${RADIO}/audio/track/nope`)).status === 404);
+
+  // 8b. Skip limit: SKIPS_PER_HOUR=3. At the budget cap the engine backfills
+  // upcoming from the library, so skip always has a target to consume.
+  const skipStatuses = [];
+  for (let i = 0; i < 5; i++) {
+    await sleep(200); // let backfill top up the queue between skips
+    skipStatuses.push((await api('/api/skip', { method: 'POST' })).status);
+  }
+  const s = await state();
+  check('skip limit reported in state', s.skipsPerHour === 3 && typeof s.skipsLeft === 'number', `left=${s.skipsLeft}/${s.skipsPerHour}`);
+  check('skip past limit returns 429', skipStatuses.includes(429), skipStatuses.join(','));
 
   // 9. SSE pushes state to clients.
   const sse = await fetch(`http://localhost:${RADIO}/api/events`);

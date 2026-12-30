@@ -68,8 +68,10 @@ export const config = {
   /** A track costs a credit hold before dispatch, so a stuck loop is real money. */
   durationSeconds,
   lookahead: clamp(num('LOOKAHEAD', 3), 1, 6),
-  tracksPerHour: clamp(num('TRACKS_PER_HOUR', 12), 1, 60),
+  tracksPerHour: clamp(num('TRACKS_PER_HOUR', 24), 1, 60),
   maxConcurrentRenders: clamp(num('MAX_CONCURRENT_RENDERS', 1), 1, 4),
+  /** Soft limit on listener-initiated skips per rolling hour. */
+  skipsPerHour: clamp(num('SKIPS_PER_HOUR', 3), 0, 60),
   musicTimeoutMs: clamp(num('MUSIC_TIMEOUT_MS', 420_000), 15_000, 1_800_000),
   speechTimeoutMs: clamp(num('SPEECH_TIMEOUT_MS', 30_000), 2_000, 120_000),
 
