@@ -53,8 +53,10 @@ export default function App() {
   /** Bumped on power off; async take-overs check it and bail if superseded. */
   const powerGen = useRef(0);
 
+  const fillerRestarts = useRef(0);
   const onTrackStart = useCallback((track: Track) => {
     currentId.current = track.id;
+    fillerRestarts.current = 0;
     json('/api/now-playing', { method: 'POST', body: JSON.stringify({ id: track.id }) }).catch(() => {});
   }, []);
 
@@ -86,12 +88,19 @@ export default function App() {
   playRef.current = player.play;
 
   const fetchFiller = useCallback(async (stationId?: string) => {
+    // A filler chain that restarts too many times is a stuck dial, not a
+    // patient DJ: stop after a few restarts and let the handoff effect play
+    // whatever has landed.
+    if (fillerRestarts.current >= 3) return;
     try {
       const id = stationId ?? stateRef.current?.station.id ?? '';
       const { clips } = (await json('/api/filler?station=' + encodeURIComponent(id))) as { clips: Clip[] };
       // The dial may have moved while the request was in flight; only the
       // current station's clips belong on the deck.
-      if (clips?.length && stateRef.current?.station.id === id) player.playFiller(clips);
+      if (clips?.length && stateRef.current?.station.id === id) {
+        fillerRestarts.current += 1;
+        player.playFiller(clips);
+      }
     } catch {
       /* silence beats a stuck player */
     }
@@ -111,6 +120,17 @@ export default function App() {
     json('/api/endpoint').then(setEndpoint).catch(() => {});
     return () => es.close();
   }, []);
+
+  /**
+   * The handoff: the moment a track lands while the DJ is talking filler (or
+   * the dial is armed but silent), play it. Without this, a filler chain that
+   * keeps restarting can talk forever while a finished track sits queued.
+   */
+  useEffect(() => {
+    if (!armedRef.current || player.playing) return;
+    const next = state?.upcoming.find((t) => t.id !== currentId.current);
+    if (next) playRef.current?.(next);
+  }, [state, player.playing]);
 
   // Tell the engine a browser is listening, so it only spends when someone's here.
   // Powered off reports 0, so the station goes standby and stops spending.

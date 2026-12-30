@@ -58,6 +58,9 @@ export function usePlayer(
   /** Talking-head clips: spoken immediately so the dial is never silent.
    *  `extended` marks that the still-cutting line was already fetched. */
   const filler = useRef<{ clips: Clip[]; i: number; extended?: boolean }>({ clips: [], i: 0 });
+  /** Pool restarts since the last real track. Filler is a bridge, not a
+   *  programme: after a few restarts it stops instead of talking forever. */
+  const fillerRestarts = useRef(0);
   const [filling, setFilling] = useState(false);
   const fillingRef = useRef(false);
   const trackRef = useRef<Track | null>(null);
@@ -221,6 +224,8 @@ export function usePlayer(
   const play = useCallback(
     (next: Track | null) => {
       if (!next || next.id === trackRef.current?.id) return;
+      // A real track resets the filler restart budget.
+      fillerRestarts.current = 0;
       trackRef.current = next;
       setTrack(next);
       setElapsed(0);
@@ -304,6 +309,8 @@ export function usePlayer(
       // is legitimate — and required, or a track arriving after the clips ends
       // would hit play()'s armed gate and stay silent.
       armed.current = true;
+      // Only a fresh take-over may restart the chain; restarts from the
+      // ended fallback are counted so the DJ cannot loop forever.
       filler.current = { clips, i: 0, extended: false };
       fillingRef.current = true;
       setFilling(true);
@@ -346,8 +353,9 @@ export function usePlayer(
     const el = decks[active.current];
     if (i + 1 >= clips.length) {
       // Pool exhausted but the render hasn't landed: ask App for a "still
-      // cutting" line instead of falling silent. Only once per pool, so a
-      // dead endpoint cannot loop forever.
+      // cutting" line instead of falling silent. Only once per pool — the
+      // extended flag must survive the swap below, or the still-cutting clip
+      // re-triggers this branch and the DJ talks forever.
       if (filler.current.extended) {
         el._filler = false;
         stopRef.current();
@@ -359,7 +367,7 @@ export function usePlayer(
         .current?.()
         .then((more) => {
           if (more?.length) {
-            filler.current = { clips: more, i: 0 };
+            filler.current = { clips: more, i: 0, extended: true };
             el.src = more[0].url;
             el.volume = volumeRef.current;
             el.play().catch(() => {});
